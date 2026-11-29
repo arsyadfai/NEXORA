@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -11,16 +12,36 @@ import (
 	"time"
 
 	"nexora/backend/internal/config"
+	"nexora/backend/internal/database"
 	httptransport "nexora/backend/internal/transport/http"
 )
 
 const shutdownTimeout = 10 * time.Second
 
 func main() {
+	if err := run(); err != nil {
+		log.Printf("API stopped: %v", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
 	cfg, err := config.Load()
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
+	db, err := database.Open(context.Background(), database.Config{
+		Host: cfg.DBHost, Port: cfg.DBPort, User: cfg.DBUser, Password: cfg.DBPassword, Name: cfg.DBName,
+		MaxOpenConns: cfg.DBMaxOpenConns, MaxIdleConns: cfg.DBMaxIdleConns,
+	})
+	if err != nil {
+		return fmt.Errorf("database startup failed: %w", err)
+	}
+	defer func() {
+		if err := db.Close(); err != nil {
+			log.Printf("database shutdown failed")
+		}
+	}()
 
 	server := &http.Server{
 		Addr:              cfg.Address(),
@@ -42,14 +63,25 @@ func main() {
 	select {
 	case err := <-serverErrors:
 		if !errors.Is(err, http.ErrServerClosed) {
-			log.Fatalf("HTTP server failed: %v", err)
+			return fmt.Errorf("HTTP server failed: %w", err)
 		}
 	case <-ctx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
-		if err := server.Shutdown(shutdownCtx); err != nil {
-			log.Printf("HTTP server shutdown failed")
-			_ = server.Close()
+		if err := shutdownServer(shutdownCtx, server.Shutdown, server.Close); err != nil {
+			return err
 		}
 	}
+	return nil
+}
+
+func shutdownServer(ctx context.Context, shutdown func(context.Context) error, closeServer func() error) error {
+	if err := shutdown(ctx); err != nil {
+		closeErr := closeServer()
+		if closeErr != nil {
+			return fmt.Errorf("HTTP server shutdown failed: %w", errors.Join(err, closeErr))
+		}
+		return fmt.Errorf("HTTP server shutdown failed: %w", err)
+	}
+	return nil
 }
