@@ -46,9 +46,11 @@ Migration harus dijalankan memakai akun terpisah dengan izin DDL yang dibatasi h
 
 ## Menjalankan migration
 
-Environment variable `NEXORA_MIGRATION_DSN` harus disiapkan secara aman oleh operator di lingkungan eksekusi. Jangan pernah menampilkan nilainya di terminal atau log, atau menyimpannya dalam source control.
+Environment variable `NEXORA_MIGRATION_DSN` harus disiapkan secara aman oleh operator di lingkungan eksekusi dan menyertakan parameter system variable `time_zone=%27%2B00%3A00%27`. Driver MySQL golang-migrate menerapkan parameter system variable pada setiap koneksi yang dibuat. Jangan pernah menampilkan nilainya di terminal atau log, atau menyimpannya dalam source control.
 
-Migration tidak boleh berjalan otomatis saat aplikasi NEXORA startup. Jalankan CLI secara eksplisit dan terkontrol setelah review serta backup. Contoh berikut memakai placeholder; berikan DSN aman melalui konfigurasi lokal/lingkungan operator dan jangan mengganti placeholder dengan credential lalu menyimpan perintah tersebut di source control.
+Migration tidak boleh berjalan otomatis saat aplikasi NEXORA startup. Jalankan CLI secara eksplisit dan terkontrol setelah review serta backup. Sebelum migration dijalankan, verifikasi bahwa `SELECT @@session.time_zone;` menghasilkan `+00:00` menggunakan koneksi uji yang dikonfigurasi dengan `NEXORA_MIGRATION_DSN` yang sama. Pastikan DSN tersebut menyertakan parameter timezone `time_zone=%27%2B00%3A00%27`. Jangan menampilkan DSN di terminal atau log, atau menyimpannya dalam source control.
+
+Driver MySQL golang-migrate menangani opsi `multiStatements` secara internal untuk mengeksekusi berkas migration. Operator tidak perlu menambahkan atau mengaktifkan opsi `multiStatements` secara manual pada CLI.
 
 ```sh
 migrate -path migrations -database "$NEXORA_MIGRATION_DSN" up

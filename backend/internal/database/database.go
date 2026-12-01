@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"strings"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 
 const pingTimeout = 5 * time.Second
 const maxPoolConnections = 20
+const connMaxLifetime = 3 * time.Minute
 
 // Config holds the settings needed to connect to MariaDB/MySQL.
 type Config struct {
@@ -57,7 +59,12 @@ func buildDSN(c Config) (string, error) {
 	// Loc controls Go time parsing only; it does not set MariaDB session time_zone.
 	cfg.Loc = time.UTC
 	cfg.Params = map[string]string{"charset": "utf8mb4"}
-	return cfg.FormatDSN(), nil
+	// System-variable DSN parameters are applied by the driver for every new
+	// physical connection created by the pool. QueryEscape protects the SQL
+	// string value while keeping the DSN's parameter encoding unambiguous.
+	dsn := cfg.FormatDSN()
+	dsn += "&time_zone=" + url.QueryEscape("'+00:00'")
+	return dsn, nil
 }
 
 // Open creates and verifies a pooled database connection.
@@ -72,6 +79,9 @@ func Open(ctx context.Context, c Config) (*sql.DB, error) {
 	}
 	db.SetMaxOpenConns(c.MaxOpenConns)
 	db.SetMaxIdleConns(c.MaxIdleConns)
+	// A three-minute lifetime avoids overly long-lived connections and lets
+	// replacement connections reapply the session configuration.
+	db.SetConnMaxLifetime(connMaxLifetime)
 	pingCtx, cancel := context.WithTimeout(ctx, pingTimeout)
 	defer cancel()
 	if err := db.PingContext(pingCtx); err != nil {

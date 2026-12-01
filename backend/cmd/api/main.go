@@ -8,12 +8,16 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
 	"nexora/backend/internal/config"
 	"nexora/backend/internal/database"
 	httptransport "nexora/backend/internal/transport/http"
+
+	"github.com/joho/godotenv"
 )
 
 const shutdownTimeout = 10 * time.Second
@@ -26,6 +30,9 @@ func main() {
 }
 
 func run() error {
+	if err := loadEnvironment(); err != nil {
+		return err
+	}
 	cfg, err := config.Load()
 	if err != nil {
 		return err
@@ -71,6 +78,39 @@ func run() error {
 		if err := shutdownServer(shutdownCtx, server.Shutdown, server.Close); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func loadEnvironment() error {
+	executablePath, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("unable to locate API executable for environment configuration")
+	}
+	return loadEnvironmentFile(environmentFilePath(executablePath, os.Getenv("NEXORA_ENV_FILE")))
+}
+
+func environmentFilePath(executablePath, configuredPath string) string {
+	configuredPath = strings.TrimSpace(configuredPath)
+	if configuredPath == "" {
+		configuredPath = ".env"
+	}
+	if filepath.IsAbs(configuredPath) {
+		return filepath.Clean(configuredPath)
+	}
+	return filepath.Clean(filepath.Join(filepath.Dir(executablePath), configuredPath))
+}
+
+func loadEnvironmentFile(envPath string) error {
+	if _, err := os.Stat(envPath); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("unable to check backend .env configuration")
+	}
+	if err := godotenv.Load(envPath); err != nil {
+		// Do not include the parser or filesystem error: it may contain file content.
+		return fmt.Errorf("unable to load backend .env configuration")
 	}
 	return nil
 }

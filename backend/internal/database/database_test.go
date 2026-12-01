@@ -23,6 +23,12 @@ func TestDSNConfiguration(t *testing.T) {
 	if parsed.Addr != "127.0.0.1:3306" || parsed.DBName != "nexora_dev" || !parsed.ParseTime || parsed.Loc != time.UTC || !strings.Contains(dsn, "charset=utf8mb4") {
 		t.Fatalf("unexpected DSN settings: %+v", parsed)
 	}
+	if !strings.Contains(dsn, "time_zone=%27%2B00%3A00%27") {
+		t.Fatalf("DSN does not contain the encoded UTC session timezone: %s", dsn)
+	}
+	if got := parsed.Params["time_zone"]; got != "'+00:00'" {
+		t.Fatalf("unexpected parsed session timezone %q", got)
+	}
 }
 
 func TestDSNRejectsInvalidPool(t *testing.T) {
