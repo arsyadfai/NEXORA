@@ -1,6 +1,6 @@
 # Arsitektur NEXORA
 
-**Status dokumen:** rancangan awal; komponen dan alur yang dijelaskan di sini masih planned kecuali dinyatakan sudah diterapkan di dokumentasi status proyek.
+**Status dokumen:** rancangan target. Fondasi Go/Gin, config dan koneksi MariaDB, router health, serta migration Identity/RBAC sudah tersedia. Authentication, modul domain, repository/service, middleware auth/RBAC, dan frontend masih planned. Keputusan Authentication final Fase 2.1 berada di [`AUTHENTICATION_DESIGN.md`](AUTHENTICATION_DESIGN.md).
 
 Dokumen ini menerjemahkan keputusan dalam `AGENTS.md` dan kebutuhan produk di `DESIGN.md` ke dalam batas sistem yang dapat dikembangkan bertahap. NEXORA menggunakan **modular monolith**: satu aplikasi backend yang dikelompokkan berdasarkan kemampuan bisnis, dengan batas dan tanggung jawab yang jelas. Rancangan ini tidak mengasumsikan layanan terdistribusi.
 
@@ -22,10 +22,10 @@ Pengguna
 Frontend React (planned)
    │ HTTPS / REST API
    ▼
-Backend Go + Gin (planned; modular monolith)
-   ├── Middleware: autentikasi, otorisasi, validasi, penanganan error
-   ├── Modul domain dan layanan aplikasi
-   ├── Adapter repositori / akses data
+Backend Go + Gin (foundation implemented; Authentication planned; modular monolith)
+   ├── Middleware: autentikasi, otorisasi, validasi, penanganan error (planned)
+   ├── Modul domain dan layanan aplikasi (planned)
+   ├── Adapter repositori / akses data (planned)
    ├── Integrasi provider LLM (di balik abstraksi provider)
    └── Pipeline RAG dan registry tool AI (tahapan lanjutan)
           │                         │
@@ -39,6 +39,8 @@ Diagram tersebut adalah target desain, bukan gambaran komponen yang sudah berjal
 ## Backend
 
 Backend direncanakan sebagai aplikasi Go dengan Gin yang menyediakan REST API. Handler menerjemahkan permintaan HTTP ke layanan aplikasi, tetapi tidak memuat aturan bisnis atau kueri basis data secara langsung. Layanan aplikasi mengoordinasikan aturan domain dan transaksi; adapter repositori menangani persistensi MariaDB.
+
+Fondasi server saat ini tersedia di `backend/cmd/api`, `backend/internal/config`, `backend/internal/database`, dan `backend/internal/transport/http`; router hanya menyediakan health endpoint. Migration Identity/RBAC sudah ada, tetapi belum ada kode Authentication atau domain repository/service. Opaque session token, Argon2id, cookie browser, CSRF/Origin, rate limit, RBAC middleware, dan CLI bootstrap adalah rancangan, bukan fitur yang sudah berjalan. Rincian flow, parameter, kebijakan, dan transaksi ditetapkan dalam `AUTHENTICATION_DESIGN.md`.
 
 Middleware dan lapisan lintas fungsi direncanakan untuk menangani autentikasi, otorisasi, validasi, batas permintaan yang sesuai, respons error yang aman, serta pencatatan aktivitas. Kontrak REST akan didokumentasikan dengan OpenAPI/Swagger.
 
@@ -90,7 +92,7 @@ MariaDB adalah basis data relasional yang direncanakan, menggunakan instalasi XA
 
 Perubahan skema dikelola melalui berkas migrasi versi menggunakan `golang-migrate`. Jangan menganggap basis data kosong atau mengubah basis data XAMPP yang ada tanpa persetujuan eksplisit. Sebelum perubahan kompatibilitas, versi basis data harus diperiksa. Migrasi destruktif memerlukan backup yang ditinjau dan persetujuan eksplisit; migrasi yang dapat dibalik lebih disukai.
 
-Dokumen ini tidak menetapkan skema tabel, strategi pooling, maupun versi MariaDB karena keputusan tersebut belum dikonfirmasi.
+Target database proyek menurut konteks saat ini adalah MariaDB 10.11.20. Server aktual tetap diverifikasi sebelum perubahan schema. Skema identity aktual mengikuti migration `backend/migrations/20261129173255_create_identity_rbac.up.sql`; rancangan domain lain berada di `DATABASE_DESIGN.md`. Migration tidak berjalan otomatis saat startup.
 
 ## Rancangan integrasi AI dan RAG
 
@@ -112,18 +114,21 @@ Tidak ada eksekusi SQL atau shell arbitrer oleh AI. AI tidak dapat melewati otor
 
 ## Struktur direktori yang dituju
 
-Nama paket dan subdirektori backend/frontend belum dibuat. Peta berikut hanya menunjukkan ruang tanggung jawab berdasarkan struktur proyek saat ini:
+Paket domain backend dan struktur frontend belum dibuat. Peta berikut hanya menunjukkan ruang tanggung jawab berdasarkan struktur proyek saat ini:
 
 ```text
-backend/          # aplikasi Go, API, modul domain, adapter, migrasi (planned)
+backend/          # fondasi Go/Gin, config, database, health, migration identity; modul auth/domain planned
 frontend/         # aplikasi React/TypeScript (planned)
 infrastructure/   # artefak infrastruktur/config yang kelak diperlukan (planned)
 scripts/          # skrip pendukung proyek (planned)
 docs/
   DESIGN.md       # baseline produk dan UI/UX
   ARCHITECTURE.md # rancangan arsitektur
+  DATABASE_DESIGN.md # rancangan schema dan operasional database
+  ERD.md          # diagram relasi target
+  AUTHENTICATION_DESIGN.md # keputusan keamanan Authentication
 ```
 
 ## Tahapan implementasi
 
-Urutan implementasi mengikuti roadmap proyek: fondasi dan konektivitas; middleware, autentikasi, RBAC serta validasi; tiket dan operasi inti; frontend untuk alur inti; provider LLM; RAG; tool calling dengan persetujuan dan audit; kemudian penguatan pengujian, keamanan, logging, evaluasi, deployment, dan CI/CD. Seluruh komponen di dokumen ini berstatus planned sampai benar-benar dibangun.
+Urutan implementasi mengikuti roadmap proyek: fondasi dan konektivitas (sebagian tersedia); middleware, autentikasi, RBAC serta validasi; tiket dan operasi inti; frontend untuk alur inti; provider LLM; RAG; tool calling dengan persetujuan dan audit; kemudian penguatan pengujian, keamanan, logging, evaluasi, deployment, dan CI/CD. Setiap komponen tetap berstatus planned sampai benar-benar dibangun dan diverifikasi.

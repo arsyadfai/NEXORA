@@ -43,7 +43,7 @@ Keputusan stack ini merupakan baseline proyek dan tidak diganti tanpa persetujua
 
 ```text
 NEXORA/
-├── backend/          # ruang untuk backend Go (belum berisi implementasi)
+├── backend/          # fondasi Go/Gin, config, database, health, migration identity
 ├── frontend/         # ruang untuk frontend React (belum berisi implementasi)
 ├── infrastructure/   # ruang untuk artefak infrastruktur (belum berisi implementasi)
 ├── scripts/          # ruang untuk skrip proyek (belum berisi implementasi)
@@ -54,7 +54,7 @@ NEXORA/
 └── README.md
 ```
 
-Direktori aplikasi tersebut saat ini masih kosong. `docs/ARCHITECTURE.md` mendokumentasikan rancangan arsitektur; berkas implementasi dapat ditambahkan bertahap sesuai roadmap.
+Backend telah memiliki fondasi server dan migration Identity/RBAC. Authentication dan domain ITSM masih direncanakan; `docs/ARCHITECTURE.md` dan dokumen terkait membedakan implementasi saat ini dari target.
 
 ## Prasyarat
 
@@ -70,10 +70,13 @@ Versi minimum dan instruksi instalasi belum ditetapkan dalam baseline dokumentas
 
 ## Status pengembangan
 
-**Status: tahap dokumentasi fondasi.** Struktur direktori proyek tersedia, tetapi belum ada kode aplikasi maupun implementasi fitur. Roadmap mencakup fondasi, backend, ITSM inti, frontend, integrasi LLM, RAG, pemanggilan tool AI, dan profesionalisasi. Semua item roadmap harus dianggap planned sampai implementasinya benar-benar tersedia dan diverifikasi.
+**Status: fondasi backend tersedia; Authentication dirancang pada Fase 2.1 dan belum diimplementasikan.** Backend memiliki bootstrap Go/Gin, konfigurasi, koneksi database, health endpoint, dan migration Identity/RBAC. Login, session lifecycle, RBAC middleware, domain ITSM, serta frontend masih planned sampai implementasi benar-benar tersedia dan diverifikasi.
 
 ## Dokumentasi
 
 - [`AGENTS.md`](AGENTS.md) — keputusan teknologi, prinsip keamanan, workflow, dan roadmap.
 - [`docs/DESIGN.md`](docs/DESIGN.md) — identitas produk serta baseline pengalaman dan desain UI/UX.
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — rancangan batas modul dan aliran sistem.
+- [`docs/AUTHENTICATION_DESIGN.md`](docs/AUTHENTICATION_DESIGN.md) — keputusan keamanan dan flow Authentication Fase 2.1.
+- [`docs/DATABASE_DESIGN.md`](docs/DATABASE_DESIGN.md) — rancangan skema dan operasional database.
+- [`docs/ERD.md`](docs/ERD.md) — diagram relasi schema.
