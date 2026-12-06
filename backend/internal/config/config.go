@@ -55,6 +55,22 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("NEXORA_HOST must not be empty")
 	}
 
+	dbCfg, err := loadDatabase(cfg)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg.DBHost, cfg.DBPort, cfg.DBUser, cfg.DBPassword, cfg.DBName = dbCfg.DBHost, dbCfg.DBPort, dbCfg.DBUser, dbCfg.DBPassword, dbCfg.DBName
+	cfg.DBMaxOpenConns, cfg.DBMaxIdleConns = dbCfg.DBMaxOpenConns, dbCfg.DBMaxIdleConns
+	return cfg, nil
+}
+
+// LoadDatabase reads database settings without validating HTTP server settings.
+func LoadDatabase() (Config, error) {
+	return loadDatabase(defaults())
+}
+
+func loadDatabase(cfg Config) (Config, error) {
+
 	if value := os.Getenv("NEXORA_DB_HOST"); value != "" {
 		cfg.DBHost = value
 	}

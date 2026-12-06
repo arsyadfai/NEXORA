@@ -80,3 +80,27 @@ Versi minimum dan instruksi instalasi belum ditetapkan dalam baseline dokumentas
 - [`docs/AUTHENTICATION_DESIGN.md`](docs/AUTHENTICATION_DESIGN.md) — keputusan keamanan dan flow Authentication Fase 2.1.
 - [`docs/DATABASE_DESIGN.md`](docs/DATABASE_DESIGN.md) — rancangan skema dan operasional database.
 - [`docs/ERD.md`](docs/ERD.md) — diagram relasi schema.
+# Bootstrap Administrator awal
+
+CLI ini hanya untuk membuat Administrator pertama setelah migration identity/RBAC
+dan audit log sudah diterapkan. CLI menolak berjalan bila role Administrator
+sudah memiliki assignment, sehingga tidak dapat dipakai untuk membuat
+Administrator tambahan.
+
+Prasyarat: Go sesuai `backend/go.mod`, database NEXORA tersedia, dan environment
+`NEXORA_DB_HOST`, `NEXORA_DB_PORT`, `NEXORA_DB_USER`, `NEXORA_DB_PASSWORD`, serta
+`NEXORA_DB_NAME` terisi. Akun database perlu hak akses yang dibutuhkan untuk
+membaca/mengunci role dan membuat user, assignment, serta audit log. Pastikan
+terminal interaktif tersedia; password diminta tersembunyi dan tidak diterima
+sebagai argumen atau environment variable.
+
+Dari direktori `backend`, jalankan:
+
+```powershell
+go run ./cmd/bootstrap-admin
+```
+
+Masukkan email, nama tampilan, password, dan konfirmasi password ketika diminta.
+Password minimal mengikuti aturan package `internal/security/password`.
+Jika operasi gagal, semua perubahan dalam transaksi dibatalkan. Simpan
+kredensial Administrator secara aman setelah proses selesai.
