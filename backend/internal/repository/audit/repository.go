@@ -51,11 +51,22 @@ func (r *Repository) RecordSession(ctx context.Context, tx *sql.Tx, event authen
 	if tx == nil {
 		return fmt.Errorf("audit transaction is required")
 	}
+	auditEvent, err := sessionAuditEvent(event)
+	if err != nil {
+		return err
+	}
+	return NewRepository(tx).Insert(ctx, auditEvent)
+}
+
+func sessionAuditEvent(event authentication.SessionAuditEvent) (Event, error) {
+	if !allowedSessionActions[event.Action] {
+		return Event{}, fmt.Errorf("invalid session audit action")
+	}
 	var metadata map[string]any
 	if event.ReasonCode != "" {
 		metadata = map[string]any{"reason_code": event.ReasonCode}
 	}
-	return NewRepository(tx).Insert(ctx, Event{
+	result := Event{
 		ActorUserID: event.ActorUserID,
 		RequestID:   event.RequestID,
 		Action:      event.Action,
@@ -63,7 +74,12 @@ func (r *Repository) RecordSession(ctx context.Context, tx *sql.Tx, event authen
 		SourceIP:    event.SourceIP,
 		UserAgent:   event.UserAgent,
 		Metadata:    metadata,
-	})
+	}
+	if event.TargetSessionID != "" {
+		result.TargetType = "session"
+		result.TargetPublicID = event.TargetSessionID
+	}
+	return result, nil
 }
 
 var codePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]*$`)
@@ -83,6 +99,17 @@ var allowedChangedFields = map[string]bool{
 var allowedReasonCodes = map[string]bool{
 	"user_requested": true, "resolved": true, "duplicate": true,
 	"policy_violation": true, "administrative_action": true,
+	authentication.AuditReasonTokenReuse:      true,
+	authentication.AuditReasonIdleExpired:     true,
+	authentication.AuditReasonAbsoluteExpired: true,
+}
+var allowedSessionActions = map[string]bool{
+	authentication.AuditActionSessionCreated:          true,
+	authentication.AuditActionSessionRotated:          true,
+	authentication.AuditActionSessionRevoked:          true,
+	authentication.AuditActionSessionFamilyRevoked:    true,
+	authentication.AuditActionSessionReuseDetected:    true,
+	authentication.AuditActionSessionValidationFailed: true,
 }
 var allowedStatuses = map[string]bool{
 	"open": true, "in_progress": true, "waiting_for_requester": true,
@@ -218,7 +245,8 @@ func validateMetadata(metadata map[string]any) error {
 			case "role_code":
 				allowed = allowedRoleCodes
 			}
-			if !validText(code, 64, true) || !codePattern.MatchString(code) || !allowed[code] || sensitiveMetadataValue.MatchString(code) {
+			isTokenReuseReason := key == "reason_code" && code == authentication.AuditReasonTokenReuse
+			if !validText(code, 64, true) || !codePattern.MatchString(code) || !allowed[code] || (sensitiveMetadataValue.MatchString(code) && !isTokenReuseReason) {
 				return fmt.Errorf("invalid audit metadata value")
 			}
 		}

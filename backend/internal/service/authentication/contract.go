@@ -94,10 +94,16 @@ const (
 	AuditActionSessionFamilyRevoked    = "auth.session.family_revoked"
 	AuditActionSessionReuseDetected    = "auth.session.reuse_detected"
 	AuditActionSessionValidationFailed = "auth.session.validation_failed"
+
+	// Session lifecycle reason codes describe why validation failed or a
+	// session family was revoked. Rotation is represented by its own action.
+	AuditReasonTokenReuse      = "token_reuse"
+	AuditReasonIdleExpired     = "idle_expired"
+	AuditReasonAbsoluteExpired = "absolute_expired"
 )
 
 // SessionAuditEvent contains only categorical data and an optional public session
-// identifier (the session's public ID). Its type deliberately has no field for
+// identifier (the session's public ID, never its internal database ID). Its type deliberately has no field for
 // a raw token or token hash. Action must be one of the AuditActionSession* values.
 type SessionAuditEvent struct {
 	ActorUserID     *uint64

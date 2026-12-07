@@ -8,6 +8,8 @@ import (
 	"net"
 	"strings"
 	"testing"
+
+	"nexora/backend/internal/service/authentication"
 )
 
 type fakeExecutor struct {
@@ -40,6 +42,65 @@ func TestEventValidationAndInsert(t *testing.T) {
 	}
 	if got := exec.args[7]; got != "NEXORA test client" {
 		t.Fatalf("user agent argument = %#v", got)
+	}
+}
+
+func TestSessionAuditAdapterMapsPublicTargetAndAllowsMissingTarget(t *testing.T) {
+	publicID := "550e8400-e29b-41d4-a716-446655440000"
+	event := authentication.SessionAuditEvent{
+		Action: authentication.AuditActionSessionRotated, Outcome: authentication.AuditOutcomeSuccess,
+		TargetSessionID: publicID,
+	}
+	mapped, err := sessionAuditEvent(event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mapped.TargetType != "session" || mapped.TargetPublicID != publicID {
+		t.Fatalf("mapped target = (%q, %q)", mapped.TargetType, mapped.TargetPublicID)
+	}
+	if err := mapped.Validate(); err != nil {
+		t.Fatalf("mapped event is invalid: %v", err)
+	}
+	exec := &fakeExecutor{}
+	if err := NewRepository(exec).Insert(context.Background(), mapped); err != nil {
+		t.Fatal(err)
+	}
+	if exec.args[3] != "session" || exec.args[4] != publicID {
+		t.Fatalf("stored target args = (%#v, %#v)", exec.args[3], exec.args[4])
+	}
+
+	event.TargetSessionID = ""
+	mapped, err = sessionAuditEvent(event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mapped.TargetType != "" || mapped.TargetPublicID != "" {
+		t.Fatalf("missing target changed behavior: (%q, %q)", mapped.TargetType, mapped.TargetPublicID)
+	}
+}
+
+func TestSessionAuditAdapterAllowsLifecycleReasonsAndRejectsUnknownAction(t *testing.T) {
+	for _, tc := range []struct{ action, outcome, reason string }{
+		{authentication.AuditActionSessionReuseDetected, authentication.AuditOutcomeSuccess, authentication.AuditReasonTokenReuse},
+		{authentication.AuditActionSessionValidationFailed, authentication.AuditOutcomeFailure, authentication.AuditReasonIdleExpired},
+		{authentication.AuditActionSessionValidationFailed, authentication.AuditOutcomeFailure, authentication.AuditReasonAbsoluteExpired},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			mapped, err := sessionAuditEvent(authentication.SessionAuditEvent{
+				Action: tc.action, Outcome: tc.outcome, ReasonCode: tc.reason,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := mapped.Validate(); err != nil {
+				t.Fatalf("lifecycle reason rejected: %v", err)
+			}
+		})
+	}
+	if _, err := sessionAuditEvent(authentication.SessionAuditEvent{
+		Action: "auth.session.arbitrary", Outcome: authentication.AuditOutcomeSuccess,
+	}); err == nil {
+		t.Fatal("unknown session action accepted")
 	}
 }
 
