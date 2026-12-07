@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 const transactionTestDriverName = "nexora_authentication_transaction_test"
@@ -57,6 +58,32 @@ func (r *transactionCapturingSession) Create(_ context.Context, tx *sql.Tx, _ Ne
 	r.tx = tx
 	return nil
 }
+func (r *transactionCapturingSession) FindByTokenHash(_ context.Context, tx *sql.Tx, _ string) (*Session, error) {
+	r.tx = tx
+	return nil, nil
+}
+func (r *transactionCapturingSession) LockFamily(_ context.Context, tx *sql.Tx, _ string) ([]Session, error) {
+	r.tx = tx
+	return nil, nil
+}
+func (r *transactionCapturingSession) UpdateLastUsedAt(_ context.Context, tx *sql.Tx, _ uint64, _ time.Time) error {
+	r.tx = tx
+	return nil
+}
+func (r *transactionCapturingSession) Rotate(_ context.Context, tx *sql.Tx, _ uint64, _ NewSession) error {
+	r.tx = tx
+	return nil
+}
+func (r *transactionCapturingSession) Revoke(_ context.Context, tx *sql.Tx, _ uint64, _ time.Time) error {
+	r.tx = tx
+	return nil
+}
+func (r *transactionCapturingSession) RevokeFamily(_ context.Context, tx *sql.Tx, _ string, _ time.Time) error {
+	r.tx = tx
+	return nil
+}
+
+var _ SessionRepository = (*transactionCapturingSession)(nil)
 
 type transactionCapturingIdentity struct{ tx *sql.Tx }
 
@@ -74,6 +101,12 @@ func (r *transactionCapturingAudit) RecordLogin(_ context.Context, tx *sql.Tx, _
 	r.tx = tx
 	return nil
 }
+func (r *transactionCapturingAudit) RecordSession(_ context.Context, tx *sql.Tx, _ SessionAuditEvent) error {
+	r.tx = tx
+	return nil
+}
+
+var _ AuditRepository = (*transactionCapturingAudit)(nil)
 
 func TestSQLTransactionRunnerSharesConcreteTransactionHandle(t *testing.T) {
 	driverInstance := transactionTestDriverInstance
@@ -97,7 +130,7 @@ func TestSQLTransactionRunnerSharesConcreteTransactionHandle(t *testing.T) {
 		if _, err := identity.FindForAuthentication(ctx, tx, 1); err != nil {
 			return err
 		}
-		if err := session.Create(ctx, tx, NewSession{UserID: 1, TokenHash: "hash"}); err != nil {
+		if err := session.Create(ctx, tx, NewSession{PublicID: "session-public-id", UserID: 1, FamilyID: "family-id", TokenHash: "hash"}); err != nil {
 			return err
 		}
 		return audit.RecordLogin(ctx, tx, LoginAuditEvent{Outcome: "success"})
@@ -119,6 +152,74 @@ func TestSQLTransactionRunnerSharesConcreteTransactionHandle(t *testing.T) {
 	}
 	if got := driverInstance.rollbacks.Load(); got != 0 {
 		t.Fatalf("transactions rolled back = %d, want 0", got)
+	}
+}
+
+func TestSessionReuseRevocationAndAuditCommitTogether(t *testing.T) {
+	driverInstance := transactionTestDriverInstance
+	driverInstance.begins.Store(0)
+	driverInstance.commits.Store(0)
+	driverInstance.rollbacks.Store(0)
+	db, err := sql.Open(transactionTestDriverName, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+
+	session := &transactionCapturingSession{}
+	audit := &transactionCapturingAudit{}
+	runner := SQLTransactionRunner{DB: db}
+	var callbackTx *sql.Tx
+	err = runner.WithinTransaction(context.Background(), func(ctx context.Context, tx *sql.Tx) error {
+		callbackTx = tx
+		if err := session.RevokeFamily(ctx, tx, "family-id", time.Now()); err != nil {
+			return err
+		}
+		return audit.RecordSession(ctx, tx, SessionAuditEvent{
+			Action: AuditActionSessionReuseDetected, Outcome: AuditOutcomeSuccess, ReasonCode: "token_reuse",
+		})
+	})
+	if err != nil {
+		t.Fatalf("commit reuse response transaction: %v", err)
+	}
+	// This contract test verifies only that revocation and its audit record share
+	// the transaction and that the transaction commits successfully.
+	if session.tx != callbackTx || audit.tx != callbackTx {
+		t.Fatal("family revocation and audit did not receive the same transaction")
+	}
+	if got := driverInstance.commits.Load(); got != 1 {
+		t.Fatalf("transactions committed = %d, want 1", got)
+	}
+	if got := driverInstance.rollbacks.Load(); got != 0 {
+		t.Fatalf("transactions rolled back = %d, want 0", got)
+	}
+}
+
+func TestSessionLifecycleAuditActions(t *testing.T) {
+	got := []string{
+		AuditActionSessionCreated,
+		AuditActionSessionRotated,
+		AuditActionSessionRevoked,
+		AuditActionSessionFamilyRevoked,
+		AuditActionSessionReuseDetected,
+		AuditActionSessionValidationFailed,
+	}
+	want := []string{
+		"auth.session.created",
+		"auth.session.rotated",
+		"auth.session.revoked",
+		"auth.session.family_revoked",
+		"auth.session.reuse_detected",
+		"auth.session.validation_failed",
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("audit action %d = %q, want %q", i, got[i], want[i])
+		}
+	}
+	if AuditOutcomeSuccess != "success" || AuditOutcomeFailure != "failure" {
+		t.Fatalf("unexpected lifecycle audit outcomes: %q, %q", AuditOutcomeSuccess, AuditOutcomeFailure)
 	}
 }
 

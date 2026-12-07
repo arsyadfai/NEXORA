@@ -1,7 +1,5 @@
 // Package authentication defines the service boundary for authentication flows.
 // It intentionally contains contracts only; orchestration belongs to a later step.
-// Session rotation, token reuse detection, and family revocation belong to a later
-// session lifecycle step and are not supported by the interfaces in this package yet.
 package authentication
 
 import (
@@ -9,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net"
 	"time"
 
 	"nexora/backend/internal/database"
@@ -70,11 +69,48 @@ type TransactionRunner interface {
 
 type SessionRepository interface {
 	Create(ctx context.Context, tx *sql.Tx, session NewSession) error
+	FindByTokenHash(ctx context.Context, tx *sql.Tx, tokenHash string) (*Session, error)
+	LockFamily(ctx context.Context, tx *sql.Tx, familyID string) ([]Session, error)
+	UpdateLastUsedAt(ctx context.Context, tx *sql.Tx, sessionID uint64, at time.Time) error
+	Rotate(ctx context.Context, tx *sql.Tx, oldSessionID uint64, replacement NewSession) error
+	Revoke(ctx context.Context, tx *sql.Tx, sessionID uint64, at time.Time) error
+	RevokeFamily(ctx context.Context, tx *sql.Tx, familyID string, at time.Time) error
 }
 
 type AuditRepository interface {
 	RecordLogin(ctx context.Context, tx *sql.Tx, event LoginAuditEvent) error
+	RecordSession(ctx context.Context, tx *sql.Tx, event SessionAuditEvent) error
 }
+
+const (
+	AuditOutcomeSuccess = "success"
+	AuditOutcomeFailure = "failure"
+
+	AuditActionSessionCreated          = "auth.session.created"
+	AuditActionSessionRotated          = "auth.session.rotated"
+	AuditActionSessionRevoked          = "auth.session.revoked"
+	AuditActionSessionFamilyRevoked    = "auth.session.family_revoked"
+	AuditActionSessionReuseDetected    = "auth.session.reuse_detected"
+	AuditActionSessionValidationFailed = "auth.session.validation_failed"
+)
+
+// SessionAuditEvent contains only categorical data and an optional public session
+// identifier (the session's public ID). Its type deliberately has no field for
+// a raw token or token hash. Action must be one of the AuditActionSession* values.
+type SessionAuditEvent struct {
+	ActorUserID     *uint64
+	RequestID       string
+	SourceIP        net.IP
+	UserAgent       string
+	Action          string
+	TargetSessionID string
+	Outcome         string
+	ReasonCode      string
+}
+
+// Session lifecycle audit outcomes are "success" or "failure". A detected
+// reuse is a successful security mutation even though the request is rejected
+// after its transaction commits.
 
 // SQLTransactionRunner adapts the shared database transaction helper to the
 // authentication contract. The callback receives the exact *sql.Tx opened by the
@@ -106,9 +142,26 @@ type TokenGenerator interface {
 
 // NewSession deliberately accepts only a token hash, never the raw browser token.
 type NewSession struct {
+	PublicID  string
 	UserID    uint64
+	FamilyID  string
 	TokenHash string
 	ExpiresAt time.Time
+}
+
+// Session is the persisted state needed by authentication policy. Raw bearer
+// tokens are never returned by the repository.
+type Session struct {
+	ID                  uint64
+	PublicID            string
+	UserID              uint64
+	FamilyID            string
+	TokenHash           string
+	ExpiresAt           time.Time
+	CreatedAt           time.Time
+	LastUsedAt          *time.Time
+	RevokedAt           *time.Time
+	ReplacedBySessionID *uint64
 }
 
 // LoginAuditEvent contains categorical outcome data and no credentials or tokens.

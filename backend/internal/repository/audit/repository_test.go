@@ -24,7 +24,7 @@ func (f *fakeExecutor) ExecContext(_ context.Context, query string, args ...any)
 
 func validEvent() Event {
 	id := uint64(9)
-	return Event{ActorUserID: &id, RequestID: "req-123", Action: "ticket.status_changed", TargetType: "ticket", TargetPublicID: "550e8400-e29b-41d4-a716-446655440000", Outcome: "success", SourceIP: net.ParseIP("192.0.2.1"), Metadata: map[string]any{"changed_fields": []string{"status"}, "status_from": "open", "status_to": "closed"}}
+	return Event{ActorUserID: &id, RequestID: "req-123", Action: "ticket.status_changed", TargetType: "ticket", TargetPublicID: "550e8400-e29b-41d4-a716-446655440000", Outcome: "success", SourceIP: net.ParseIP("192.0.2.1"), UserAgent: "NEXORA test client", Metadata: map[string]any{"changed_fields": []string{"status"}, "status_from": "open", "status_to": "closed"}}
 }
 
 func TestEventValidationAndInsert(t *testing.T) {
@@ -32,11 +32,14 @@ func TestEventValidationAndInsert(t *testing.T) {
 	if err := NewRepository(exec).Insert(context.Background(), validEvent()); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(exec.query, "INSERT INTO audit_logs") || len(exec.args) != 8 {
+	if !strings.Contains(exec.query, "INSERT INTO audit_logs") || len(exec.args) != 9 {
 		t.Fatalf("unexpected insert statement/args: %q %d", exec.query, len(exec.args))
 	}
 	if got, ok := exec.args[6].([]byte); !ok || net.IP(got).String() != "192.0.2.1" || len(got) != net.IPv6len {
 		t.Fatalf("source IP argument = %#v", exec.args[6])
+	}
+	if got := exec.args[7]; got != "NEXORA test client" {
+		t.Fatalf("user agent argument = %#v", got)
 	}
 }
 
@@ -48,6 +51,7 @@ func TestEventRejectsInvalidFields(t *testing.T) {
 		"request ID too long": func(e *Event) { e.RequestID = strings.Repeat("a", 129) },
 		"invalid outcome":     func(e *Event) { e.Outcome = "unknown" },
 		"invalid IP":          func(e *Event) { e.SourceIP = net.IP{1, 2, 3} },
+		"user agent too long": func(e *Event) { e.UserAgent = strings.Repeat("a", 513) },
 		"invalid UUID":        func(e *Event) { e.TargetPublicID = "not-a-uuid" },
 		"unpaired target":     func(e *Event) { e.TargetType = "" },
 		"zero actor":          func(e *Event) { zero := uint64(0); e.ActorUserID = &zero },

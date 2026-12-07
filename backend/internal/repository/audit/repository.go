@@ -24,6 +24,7 @@ type Event struct {
 	TargetPublicID string
 	Outcome        string
 	SourceIP       net.IP
+	UserAgent      string
 	Metadata       map[string]any
 }
 
@@ -86,6 +87,9 @@ func (e Event) Validate() error {
 	if len(e.SourceIP) != 0 && e.SourceIP.To16() == nil {
 		return fmt.Errorf("invalid source IP")
 	}
+	if e.UserAgent != "" && !validText(e.UserAgent, 512, false) {
+		return fmt.Errorf("invalid user agent")
+	}
 	return validateMetadata(e.Metadata)
 }
 
@@ -108,7 +112,7 @@ func (r *Repository) Insert(ctx context.Context, event Event) error {
 	if event.ActorUserID != nil {
 		actor = *event.ActorUserID
 	}
-	var requestID, targetType, publicID, sourceIP any
+	var requestID, targetType, publicID, sourceIP, userAgent any
 	if event.RequestID != "" {
 		requestID = event.RequestID
 	}
@@ -119,9 +123,12 @@ func (r *Repository) Insert(ctx context.Context, event Event) error {
 		// Store both IPv4 and IPv6 in the column's canonical 16-byte form.
 		sourceIP = []byte(event.SourceIP.To16())
 	}
+	if event.UserAgent != "" {
+		userAgent = event.UserAgent
+	}
 	_, err := r.exec.ExecContext(ctx, `INSERT INTO audit_logs
-		(actor_user_id, request_id, action, target_type, target_public_id, outcome, source_ip, metadata_json)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, actor, requestID, event.Action, targetType, publicID, event.Outcome, sourceIP, metadata)
+		(actor_user_id, request_id, action, target_type, target_public_id, outcome, source_ip, user_agent, metadata_json)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, actor, requestID, event.Action, targetType, publicID, event.Outcome, sourceIP, userAgent, metadata)
 	if err != nil {
 		return fmt.Errorf("insert audit log: %w", err)
 	}
