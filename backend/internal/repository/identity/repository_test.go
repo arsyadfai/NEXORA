@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 type fakeRow struct {
@@ -152,5 +153,65 @@ func TestUUIDv4(t *testing.T) {
 	}
 	if len(id) != 36 || id[14] != '4' || !strings.ContainsAny(string(id[19]), "89ab") {
 		t.Fatalf("not UUIDv4: %q", id)
+	}
+}
+
+type credentialRow struct {
+	deleted bool
+	err     error
+}
+
+func (r credentialRow) Scan(dest ...any) error {
+	if r.err != nil {
+		return r.err
+	}
+	*dest[0].(*uint64) = 17
+	*dest[1].(*string) = "550e8400-e29b-41d4-a716-446655440000"
+	*dest[2].(*string) = "$argon2id$stored"
+	*dest[3].(*string) = "active"
+	*dest[4].(*bool) = true
+	if r.deleted {
+		*dest[5].(*sql.NullTime) = sql.NullTime{Time: time.Now(), Valid: true}
+	}
+	return nil
+}
+
+type credentialExecutor struct {
+	query string
+	args  []any
+	row   Scanner
+}
+
+func (e *credentialExecutor) ExecContext(context.Context, string, ...any) (sql.Result, error) {
+	return nil, errors.New("unexpected exec")
+}
+func (e *credentialExecutor) QueryRowContext(_ context.Context, query string, args ...any) Scanner {
+	e.query, e.args = query, args
+	return e.row
+}
+
+func TestFindByEmailCanonicalizesAndReturnsAuthenticationFields(t *testing.T) {
+	exec := &credentialExecutor{row: credentialRow{}}
+	repository := newRepository(exec)
+	got, err := repository.FindByEmail(context.Background(), " Admin@EXAMPLE.TEST ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(exec.args) != 1 || exec.args[0] != "admin@example.test" || !strings.Contains(exec.query, "password_hash") || !strings.Contains(exec.query, "deleted_at") {
+		t.Fatalf("lookup query/args = %q %#v", exec.query, exec.args)
+	}
+	if got.UserID != 17 || got.UserPublicID != "550e8400-e29b-41d4-a716-446655440000" || got.PasswordHash != "$argon2id$stored" || got.Status != "active" || !got.MustChangePassword || got.Deleted {
+		t.Fatalf("credential lookup = %+v", got)
+	}
+}
+
+func TestFindByEmailReportsDeletedAccountAndHidesInvalidEmailInput(t *testing.T) {
+	exec := &credentialExecutor{row: credentialRow{deleted: true}}
+	got, err := newRepository(exec).FindByEmail(context.Background(), "admin@example.test")
+	if err != nil || !got.Deleted {
+		t.Fatalf("deleted credential = %+v, err=%v", got, err)
+	}
+	if _, err := newRepository(exec).FindByEmail(context.Background(), "invalid"); err == nil {
+		t.Fatal("invalid email was accepted")
 	}
 }

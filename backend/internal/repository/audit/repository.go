@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+
+	"nexora/backend/internal/service/authentication"
 )
 
 // Executor is the minimal SQL surface required by Insert; *sql.Tx implements it.
@@ -31,6 +33,38 @@ type Event struct {
 type Repository struct{ exec Executor }
 
 func NewRepository(exec Executor) *Repository { return &Repository{exec: exec} }
+
+// RecordLogin adapts the audit repository to the authentication service contract.
+func (r *Repository) RecordLogin(ctx context.Context, tx *sql.Tx, event authentication.LoginAuditEvent) error {
+	if tx == nil {
+		return fmt.Errorf("audit transaction is required")
+	}
+	return NewRepository(tx).Insert(ctx, Event{
+		ActorUserID: event.ActorUserID,
+		Action:      "auth.login",
+		Outcome:     event.Outcome,
+	})
+}
+
+// RecordSession adapts session lifecycle audit events to the same transaction.
+func (r *Repository) RecordSession(ctx context.Context, tx *sql.Tx, event authentication.SessionAuditEvent) error {
+	if tx == nil {
+		return fmt.Errorf("audit transaction is required")
+	}
+	var metadata map[string]any
+	if event.ReasonCode != "" {
+		metadata = map[string]any{"reason_code": event.ReasonCode}
+	}
+	return NewRepository(tx).Insert(ctx, Event{
+		ActorUserID: event.ActorUserID,
+		RequestID:   event.RequestID,
+		Action:      event.Action,
+		Outcome:     event.Outcome,
+		SourceIP:    event.SourceIP,
+		UserAgent:   event.UserAgent,
+		Metadata:    metadata,
+	})
+}
 
 var codePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.:-]*$`)
 var uuidPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$`)
