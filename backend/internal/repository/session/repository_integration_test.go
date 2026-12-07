@@ -14,31 +14,30 @@ import (
 
 	"nexora/backend/internal/database"
 	"nexora/backend/internal/service/authentication"
+	"nexora/backend/internal/testutil"
 )
 
 func TestMariaDBSessionLifecycle(t *testing.T) {
 	if os.Getenv("NEXORA_RUN_DB_INTEGRATION") != "true" {
 		t.Skip("set NEXORA_RUN_DB_INTEGRATION=true with a dedicated *_test database to opt in")
 	}
-	get := os.Getenv
-	name := get("NEXORA_TEST_DB_NAME")
-	if name == "" || !strings.HasSuffix(strings.ToLower(name), "_test") {
-		t.Fatal("integration database name must end in _test")
+	cfg, err := testutil.LoadIntegrationDatabaseConfig()
+	if err != nil {
+		t.Fatal(err)
 	}
-	port := 3306
-	if raw := get("NEXORA_TEST_DB_PORT"); raw != "" {
-		if _, err := fmt.Sscanf(raw, "%d", &port); err != nil {
-			t.Fatal("invalid integration database port")
-		}
+	if cfg.Host != "127.0.0.1" {
+		t.Fatal("integration database host must be the approved local host")
 	}
-	cfg := database.Config{Host: get("NEXORA_TEST_DB_HOST"), Port: port, User: get("NEXORA_TEST_DB_USER"), Password: get("NEXORA_TEST_DB_PASSWORD"), Name: name, MaxOpenConns: 8, MaxIdleConns: 4}
-	if cfg.Host == "" || cfg.User == "" || cfg.Password == "" {
-		t.Fatal("integration database configuration is incomplete")
+	if cfg.Port != 3307 {
+		t.Fatal("integration database port must be the approved local port")
+	}
+	if !strings.EqualFold(cfg.Name, "nexora_test") {
+		t.Fatal("integration database name must be the approved test database")
 	}
 	ctx := context.Background()
 	db, err := database.Open(ctx, cfg)
 	if err != nil {
-		t.Fatal("open integration database")
+		t.Fatalf("open integration database: %v", err)
 	}
 	defer db.Close()
 	if err := db.QueryRow("SELECT 1 FROM auth_sessions LIMIT 0").Err(); err != nil {
