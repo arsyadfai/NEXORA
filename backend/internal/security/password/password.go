@@ -2,6 +2,7 @@
 package password
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/base64"
@@ -9,6 +10,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"golang.org/x/crypto/argon2"
@@ -31,7 +33,17 @@ const (
 	maxVerifyParallelism = 16
 	maxSaltLength        = 64
 	maxKeyLength         = 64
+	argon2Concurrency    = 2
 )
+
+type argon2Semaphore struct {
+	slots   chan struct{}
+	waiters atomic.Int32
+}
+
+// argon2Slots bounds all Argon2id work in this package. It is deliberately
+// package-wide so legacy and context-aware APIs share the same capacity.
+var argon2Slots = argon2Semaphore{slots: make(chan struct{}, argon2Concurrency)}
 
 var (
 	ErrEmptyPassword    = errors.New("password must not be empty")
@@ -43,22 +55,38 @@ var (
 
 // Hash validates a new password and returns a PHC-encoded Argon2id hash.
 func Hash(password string) (string, error) {
+	return HashContext(context.Background(), password)
+}
+
+// HashContext hashes a new password. Cancellation applies while waiting for an
+// Argon2id slot; it cannot interrupt argon2.IDKey after computation starts.
+func HashContext(ctx context.Context, password string) (string, error) {
 	if err := validatePassword(password, true); err != nil {
 		return "", err
 	}
-
-	salt := make([]byte, SaltLength)
-	if _, err := rand.Read(salt); err != nil {
-		return "", fmt.Errorf("generate password salt: %w", err)
-	}
-	key := argon2.IDKey([]byte(password), salt, Iterations, Memory, Parallelism, KeyLength)
-	return encodeHash(Parameters{Memory: Memory, Iterations: Iterations, Parallelism: Parallelism}, salt, key), nil
+	var encoded string
+	err := withArgon2Slot(ctx, &argon2Slots, func() error {
+		salt := make([]byte, SaltLength)
+		if _, err := rand.Read(salt); err != nil {
+			return fmt.Errorf("generate password salt: %w", err)
+		}
+		key := argon2.IDKey([]byte(password), salt, Iterations, Memory, Parallelism, KeyLength)
+		encoded = encodeHash(Parameters{Memory: Memory, Iterations: Iterations, Parallelism: Parallelism}, salt, key)
+		return nil
+	})
+	return encoded, err
 }
 
 // Verify compares a password to an encoded hash. It returns whether it matches
 // and, only for a match, whether the hash should be upgraded to current settings.
 // Invalid passwords and malformed/unsafe hashes return an error.
 func Verify(password, encodedHash string) (match bool, needsRehash bool, err error) {
+	return VerifyContext(context.Background(), password, encodedHash)
+}
+
+// VerifyContext verifies a password. Cancellation applies while waiting for an
+// Argon2id slot; it cannot interrupt argon2.IDKey after computation starts.
+func VerifyContext(ctx context.Context, password, encodedHash string) (match bool, needsRehash bool, err error) {
 	if err := validatePassword(password, false); err != nil {
 		return false, false, err
 	}
@@ -66,9 +94,47 @@ func Verify(password, encodedHash string) (match bool, needsRehash bool, err err
 	if err != nil {
 		return false, false, ErrMalformedHash
 	}
-	actual := argon2.IDKey([]byte(password), salt, params.Iterations, params.Memory, params.Parallelism, uint32(len(expected)))
-	match = subtle.ConstantTimeCompare(expected, actual) == 1
+	err = withArgon2Slot(ctx, &argon2Slots, func() error {
+		actual := argon2.IDKey([]byte(password), salt, params.Iterations, params.Memory, params.Parallelism, uint32(len(expected)))
+		match = subtle.ConstantTimeCompare(expected, actual) == 1
+		return nil
+	})
+	if err != nil {
+		return false, false, err
+	}
 	return match, match && params.belowBaseline(len(expected), len(salt)), nil
+}
+
+func withArgon2Slot(ctx context.Context, semaphore *argon2Semaphore, operation func() error) error {
+	if ctx == nil {
+		return errors.New("password: context must not be nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// This counter is also a deterministic, race-safe test observation point:
+	// it is incremented immediately before select and is not a mutable hook.
+	semaphore.waiters.Add(1)
+	selected := false
+	defer func() {
+		if !selected {
+			semaphore.waiters.Add(-1)
+		}
+	}()
+	select {
+	case semaphore.slots <- struct{}{}:
+		semaphore.waiters.Add(-1)
+		selected = true
+		defer func() { <-semaphore.slots }()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return operation()
+	case <-ctx.Done():
+		semaphore.waiters.Add(-1)
+		selected = true
+		return ctx.Err()
+	}
 }
 
 // Parameters are the Argon2id work factors encoded in a PHC hash.

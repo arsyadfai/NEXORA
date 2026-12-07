@@ -1,11 +1,15 @@
 package password
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"golang.org/x/crypto/argon2"
 )
@@ -111,6 +115,222 @@ func TestDecodeHashAcceptsMaximumAllowedParameters(t *testing.T) {
 	}
 	if len(salt) != SaltLength || len(key) != KeyLength {
 		t.Fatalf("decoded salt/key lengths = %d/%d, want %d/%d", len(salt), len(key), SaltLength, KeyLength)
+	}
+}
+
+func TestWithArgon2SlotBoundsConcurrencyAndReleasesAfterSuccess(t *testing.T) {
+	semaphore := &argon2Semaphore{slots: make(chan struct{}, argon2Concurrency)}
+	firstStarted := make(chan struct{})
+	secondStarted := make(chan struct{})
+	thirdStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	releaseSecond := make(chan struct{})
+	firstDone := make(chan error, 1)
+	secondDone := make(chan error, 1)
+
+	go func() {
+		firstDone <- withArgon2Slot(context.Background(), semaphore, func() error {
+			close(firstStarted)
+			<-releaseFirst
+			return nil
+		})
+	}()
+	<-firstStarted
+	go func() {
+		secondDone <- withArgon2Slot(context.Background(), semaphore, func() error {
+			close(secondStarted)
+			<-releaseSecond
+			return nil
+		})
+	}()
+	<-secondStarted
+
+	thirdDone := make(chan error, 1)
+	go func() {
+		thirdDone <- withArgon2Slot(context.Background(), semaphore, func() error {
+			close(thirdStarted)
+			return nil
+		})
+	}()
+
+	awaitWaiters(t, &semaphore.waiters, 1)
+	select {
+	case <-thirdStarted:
+		t.Fatal("third operation started while both slots were occupied")
+	default:
+	}
+	close(releaseFirst)
+	<-thirdStarted
+	if err := <-thirdDone; err != nil {
+		t.Fatalf("third operation error = %v", err)
+	}
+	close(releaseSecond)
+	if err := <-firstDone; err != nil {
+		t.Fatalf("first operation error = %v", err)
+	}
+	if err := <-secondDone; err != nil {
+		t.Fatalf("second operation error = %v", err)
+	}
+	if len(semaphore.slots) != 0 {
+		t.Fatalf("remaining occupied slots = %d, want 0", len(semaphore.slots))
+	}
+}
+
+func TestWithArgon2SlotCancellationWhileWaitingDoesNotRunOperation(t *testing.T) {
+	semaphore := &argon2Semaphore{slots: make(chan struct{}, argon2Concurrency)}
+	release := make(chan struct{})
+	holdersDone := make(chan struct{}, argon2Concurrency)
+	holdersStarted := make(chan struct{}, argon2Concurrency)
+	for range argon2Concurrency {
+		go func() {
+			_ = withArgon2Slot(context.Background(), semaphore, func() error { holdersStarted <- struct{}{}; <-release; return nil })
+			holdersDone <- struct{}{}
+		}()
+	}
+	for range argon2Concurrency {
+		<-holdersStarted
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	started := make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		close(started)
+		result <- withArgon2Slot(ctx, semaphore, func() error {
+			t.Error("operation ran despite cancellation while waiting")
+			return nil
+		})
+	}()
+	<-started
+	awaitWaiters(t, &semaphore.waiters, 1)
+	cancel()
+	if err := <-result; !errors.Is(err, context.Canceled) {
+		t.Fatalf("waiting call error = %v, want context.Canceled", err)
+	}
+	if len(semaphore.slots) != argon2Concurrency {
+		t.Fatalf("cancellation changed occupied slots to %d, want %d", len(semaphore.slots), argon2Concurrency)
+	}
+	close(release)
+	<-holdersDone
+	<-holdersDone
+}
+
+func TestWithArgon2SlotReleasesAfterOperationError(t *testing.T) {
+	semaphore := &argon2Semaphore{slots: make(chan struct{}, 1)}
+	wantErr := errors.New("operation failed")
+	if err := withArgon2Slot(context.Background(), semaphore, func() error { return wantErr }); !errors.Is(err, wantErr) {
+		t.Fatalf("operation error = %v, want %v", err, wantErr)
+	}
+	if len(semaphore.slots) != 0 {
+		t.Fatal("slot remained occupied after operation error")
+	}
+}
+
+func TestContextAPIsUseSharedArgon2Slots(t *testing.T) {
+	for _, call := range []struct {
+		name string
+		fn   func(context.Context) error
+	}{
+		{name: "hash", fn: func(ctx context.Context) error {
+			_, err := HashContext(ctx, "correct horse battery staple")
+			return err
+		}},
+		{name: "verify", fn: func(ctx context.Context) error {
+			_, _, err := VerifyContext(ctx, "correct horse battery staple", testEncodedHash("m=65536,t=3,p=1", SaltLength, KeyLength))
+			return err
+		}},
+	} {
+		t.Run(call.name, func(t *testing.T) {
+			argon2Slots.slots <- struct{}{}
+			argon2Slots.slots <- struct{}{}
+			ctx, cancel := context.WithCancel(context.Background())
+			started := make(chan struct{})
+			result := make(chan error, 1)
+			go func() { close(started); result <- call.fn(ctx) }()
+			<-started
+			awaitWaiters(t, &argon2Slots.waiters, 1)
+			cancel()
+			if err := <-result; !errors.Is(err, context.Canceled) {
+				t.Fatalf("API error = %v, want context.Canceled", err)
+			}
+			<-argon2Slots.slots
+			<-argon2Slots.slots
+		})
+	}
+}
+
+func TestLegacyAPIsWaitForSharedSemaphore(t *testing.T) {
+	release := make(chan struct{})
+	holdersStarted := make(chan struct{}, argon2Concurrency)
+	holdersDone := make(chan struct{}, argon2Concurrency)
+	for range argon2Concurrency {
+		go func() {
+			_ = withArgon2Slot(context.Background(), &argon2Slots, func() error {
+				holdersStarted <- struct{}{}
+				<-release
+				return nil
+			})
+			holdersDone <- struct{}{}
+		}()
+	}
+	for range argon2Concurrency {
+		<-holdersStarted
+	}
+	for _, call := range []struct {
+		name string
+		fn   func() error
+	}{
+		{name: "Hash", fn: func() error { _, err := Hash("correct horse battery staple"); return err }},
+		{name: "Verify", fn: func() error {
+			_, _, err := Verify("correct horse battery staple", testEncodedHash("m=8,t=1,p=1", SaltLength, KeyLength))
+			return err
+		}},
+	} {
+		t.Run(call.name, func(t *testing.T) {
+			done := make(chan error, 1)
+			go func() { done <- call.fn() }()
+			awaitWaiters(t, &argon2Slots.waiters, 1)
+			select {
+			case err := <-done:
+				t.Fatalf("legacy API finished before a slot was released: %v", err)
+			default:
+			}
+			close(release)
+			for range argon2Concurrency {
+				<-holdersDone
+			}
+			if err := <-done; err != nil {
+				t.Fatalf("legacy API error after slot release = %v", err)
+			}
+		})
+		release = make(chan struct{})
+		holdersStarted = make(chan struct{}, argon2Concurrency)
+		holdersDone = make(chan struct{}, argon2Concurrency)
+		if call.name != "Verify" {
+			for range argon2Concurrency {
+				go func() {
+					_ = withArgon2Slot(context.Background(), &argon2Slots, func() error {
+						holdersStarted <- struct{}{}
+						<-release
+						return nil
+					})
+					holdersDone <- struct{}{}
+				}()
+			}
+			for range argon2Concurrency {
+				<-holdersStarted
+			}
+		}
+	}
+}
+
+func awaitWaiters(t *testing.T, waiters *atomic.Int32, want int32) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for waiters.Load() != want {
+		if time.Now().After(deadline) {
+			t.Fatalf("waiter count = %d, want %d", waiters.Load(), want)
+		}
+		runtime.Gosched()
 	}
 }
 
