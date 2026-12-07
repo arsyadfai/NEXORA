@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"regexp"
 	"strings"
 	"time"
 
@@ -16,14 +15,13 @@ import (
 
 	"nexora/backend/internal/config"
 	"nexora/backend/internal/database"
+	identityemail "nexora/backend/internal/identity/email"
 	"nexora/backend/internal/repository/audit"
 	"nexora/backend/internal/repository/identity"
 	"nexora/backend/internal/security/password"
 )
 
 const operationTimeout = 30 * time.Second
-
-var emailPattern = regexp.MustCompile(`^[A-Za-z0-9.!#$%&'*+/=?^_` + "`" + `{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$`)
 
 func main() {
 	if err := run(os.Stdin, os.Stdout, os.Stderr); err != nil {
@@ -42,7 +40,8 @@ func run(input *os.File, output, errorOutput io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if err := validateEmail(email); err != nil {
+	email, err = canonicalizeBootstrapEmail(email)
+	if err != nil {
 		return err
 	}
 	displayName, err := promptLine(reader, output, "Nama tampilan: ")
@@ -170,11 +169,12 @@ func readSecret(input *os.File, output, errorOutput io.Writer, prompt string) (s
 	return string(value), nil
 }
 
-func validateEmail(value string) error {
-	if len(value) > 254 || !emailPattern.MatchString(value) {
-		return errors.New("format email tidak valid")
+func canonicalizeBootstrapEmail(value string) (string, error) {
+	canonical, err := identityemail.Canonicalize(value)
+	if err != nil {
+		return "", errors.New("format email tidak valid")
 	}
-	return nil
+	return canonical, nil
 }
 
 func validateDisplayName(value string) error {
