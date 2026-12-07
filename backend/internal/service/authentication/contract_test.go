@@ -70,7 +70,7 @@ func (r *transactionCapturingSession) UpdateLastUsedAt(_ context.Context, tx *sq
 	r.tx = tx
 	return nil
 }
-func (r *transactionCapturingSession) Rotate(_ context.Context, tx *sql.Tx, _ uint64, _ NewSession) error {
+func (r *transactionCapturingSession) Rotate(_ context.Context, tx *sql.Tx, _ uint64, _ NewSession, _ time.Time) error {
 	r.tx = tx
 	return nil
 }

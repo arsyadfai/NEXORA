@@ -22,6 +22,8 @@ var (
 	// ErrDependencyFailure is an internal category. Preserve its cause for protected
 	// diagnostics; transport code must not return it or its cause to the caller.
 	ErrDependencyFailure = errors.New("authentication dependency failed")
+	ErrSessionNotFound   = errors.New("session not found")
+	ErrSessionConflict   = errors.New("session state conflict")
 )
 
 // LoginInput is supplied by the transport layer. Password must never be logged or
@@ -72,7 +74,7 @@ type SessionRepository interface {
 	FindByTokenHash(ctx context.Context, tx *sql.Tx, tokenHash string) (*Session, error)
 	LockFamily(ctx context.Context, tx *sql.Tx, familyID string) ([]Session, error)
 	UpdateLastUsedAt(ctx context.Context, tx *sql.Tx, sessionID uint64, at time.Time) error
-	Rotate(ctx context.Context, tx *sql.Tx, oldSessionID uint64, replacement NewSession) error
+	Rotate(ctx context.Context, tx *sql.Tx, oldSessionID uint64, replacement NewSession, at time.Time) error
 	Revoke(ctx context.Context, tx *sql.Tx, sessionID uint64, at time.Time) error
 	RevokeFamily(ctx context.Context, tx *sql.Tx, familyID string, at time.Time) error
 }
