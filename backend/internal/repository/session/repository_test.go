@@ -98,20 +98,34 @@ func TestNilTransactionsAreRejected(t *testing.T) {
 	}
 }
 
-func TestUpdateLastUsedAtRowsAffectedZeroIsSuccess(t *testing.T) {
-	for _, affected := range []int64{0, 1} {
-		t.Run(fmt.Sprintf("affected_%d", affected), func(t *testing.T) {
-			state := newScript(queryStep([][]driver.Value{{nil}}), execStep(result{affected: affected}, nil))
+func TestUpdateLastUsedAtIsMonotonicAndRowsAffectedZeroIsSuccess(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		affected int64
+	}{
+		{name: "timestamp updated", affected: 1},
+		{name: "same or older timestamp unchanged", affected: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state := newScript(queryStep([][]driver.Value{{nil}}), execStep(result{affected: tc.affected}, nil))
 			_, tx := beginScript(t, state)
 			defer tx.Rollback()
 			at := time.Date(2026, 1, 2, 3, 4, 5, 123456789, time.FixedZone("test", 3600))
 			if err := NewRepository().UpdateLastUsedAt(context.Background(), tx, 7, at); err != nil {
 				t.Fatal(err)
 			}
-			bound := state.calls[1].args[0].Value.(time.Time)
+			if !strings.Contains(state.calls[1].query, "GREATEST(COALESCE(last_used_at, ?), ?)") {
+				t.Fatalf("update is not monotonic: %s", state.calls[1].query)
+			}
 			want := at.UTC().Truncate(time.Millisecond)
-			if !bound.Equal(want) || bound.Nanosecond() != 123000000 || bound.Location() != time.UTC {
-				t.Fatalf("bound time=%v want %v UTC", bound, want)
+			for _, arg := range []int{0, 1} {
+				bound, ok := state.calls[1].args[arg].Value.(time.Time)
+				if !ok || !bound.Equal(want) || bound.Nanosecond() != 123000000 || bound.Location() != time.UTC {
+					t.Fatalf("bound time[%d]=%v want %v UTC", arg, state.calls[1].args[arg].Value, want)
+				}
+			}
+			if got := fmt.Sprint(state.calls[1].args[2].Value); got != "7" {
+				t.Fatalf("session ID argument=%v, want 7", got)
 			}
 		})
 	}
@@ -140,15 +154,6 @@ func TestUpdateLastUsedAtRevokedMissingAndErrors(t *testing.T) {
 	want := errors.New("driver exec failure")
 	t.Run("exec", func(t *testing.T) {
 		s := newScript(queryStep([][]driver.Value{{nil}}), execStep(result{}, want))
-		_, tx := beginScript(t, s)
-		defer tx.Rollback()
-		if err := NewRepository().UpdateLastUsedAt(context.Background(), tx, 1, time.Now()); !errors.Is(err, want) {
-			t.Fatalf("error=%v", err)
-		}
-	})
-	want = errors.New("rows affected failure")
-	t.Run("rows affected", func(t *testing.T) {
-		s := newScript(queryStep([][]driver.Value{{nil}}), execStep(result{affectedErr: want}, nil))
 		_, tx := beginScript(t, s)
 		defer tx.Rollback()
 		if err := NewRepository().UpdateLastUsedAt(context.Background(), tx, 1, time.Now()); !errors.Is(err, want) {
@@ -204,7 +209,7 @@ func TestRotateStateChecksAndPostInsertFailureRollback(t *testing.T) {
 	ctx := context.Background()
 	old := sessionRow()
 	replacement := newSession()
-	now := time.Now()
+	now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	for _, tc := range []struct {
 		name   string
 		mutate func([]driver.Value, authentication.NewSession) ([]driver.Value, authentication.NewSession)
@@ -283,6 +288,55 @@ func TestRotateStateChecksAndPostInsertFailureRollback(t *testing.T) {
 	}
 }
 
+func TestRotateEnforcesSourceAbsoluteExpiry(t *testing.T) {
+	r := NewRepository()
+	at := time.Date(2026, 12, 1, 0, 0, 0, 123000000, time.UTC)
+	sourceExpiry := time.Date(2027, 1, 1, 0, 0, 0, 456000000, time.UTC)
+	for _, tc := range []struct {
+		name         string
+		sourceExpiry time.Time
+		replacement  time.Time
+		wantConflict bool
+	}{
+		{name: "same absolute expiry accepted", sourceExpiry: sourceExpiry, replacement: sourceExpiry.Add(900 * time.Microsecond)},
+		{name: "expiry beyond source rejected", sourceExpiry: sourceExpiry, replacement: sourceExpiry.Add(time.Millisecond), wantConflict: true},
+		{name: "replacement expires at rotation rejected", sourceExpiry: sourceExpiry, replacement: at, wantConflict: true},
+		{name: "replacement expired before rotation rejected", sourceExpiry: sourceExpiry, replacement: at.Add(-time.Millisecond), wantConflict: true},
+		{name: "source already expired rejected", sourceExpiry: at, replacement: at, wantConflict: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			row := sessionRow()
+			row[5] = tc.sourceExpiry
+			replacement := newSession()
+			replacement.ExpiresAt = tc.replacement
+			state := newScript(queryStep(rowsFrom(row)))
+			if !tc.wantConflict {
+				state = newScript(queryStep(rowsFrom(row)), execStep(result{lastID: 44}, nil), execStep(result{affected: 1}, nil))
+			}
+			_, tx := beginScript(t, state)
+			defer tx.Rollback()
+			err := r.Rotate(context.Background(), tx, 1, replacement, at)
+			if tc.wantConflict {
+				if !errors.Is(err, authentication.ErrSessionConflict) {
+					t.Fatalf("error=%v want %v", err, authentication.ErrSessionConflict)
+				}
+				if len(state.calls) != 1 {
+					t.Fatalf("expiry conflict performed mutation SQL: %d calls", len(state.calls))
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			bound, ok := state.calls[1].args[4].Value.(time.Time)
+			want := databaseTime(tc.sourceExpiry)
+			if !ok || !bound.Equal(want) || bound.Location() != time.UTC {
+				t.Fatalf("replacement expiry bound=%v want %v UTC", state.calls[1].args[4].Value, want)
+			}
+		})
+	}
+}
+
 func TestRotateInsertAndLastInsertIDErrors(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -296,7 +350,7 @@ func TestRotateInsertAndLastInsertIDErrors(t *testing.T) {
 			state := newScript(queryStep(rowsFrom(sessionRow())), execStep(tc.insert.result, tc.insert.err))
 			_, tx := beginScript(t, state)
 			defer tx.Rollback()
-			err := NewRepository().Rotate(context.Background(), tx, 1, newSession(), time.Now())
+			err := NewRepository().Rotate(context.Background(), tx, 1, newSession(), time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
 			if err == nil {
 				t.Fatal("expected error")
 			}
@@ -375,11 +429,15 @@ func TestEveryWriteBindsUTCMillisecondTime(t *testing.T) {
 		_, tx := beginScript(t, state)
 		defer tx.Rollback()
 		s := newSession()
-		s.ExpiresAt = input
+		s.ExpiresAt = input.Add(time.Hour)
 		if err := r.Rotate(ctx, tx, 1, s, input); err != nil {
 			t.Fatal(err)
 		}
-		assertTime(t, state.calls[1].args[4].Value)
+		replacementExpiry, ok := state.calls[1].args[4].Value.(time.Time)
+		wantExpiry := databaseTime(input.Add(time.Hour))
+		if !ok || !replacementExpiry.Equal(wantExpiry) || replacementExpiry.Location() != time.UTC || replacementExpiry.Nanosecond() != 987000000 {
+			t.Fatalf("replacement expiry=%#v want %v UTC", state.calls[1].args[4].Value, wantExpiry)
+		}
 		assertTime(t, state.calls[2].args[0].Value)
 	})
 	t.Run("Revoke", func(t *testing.T) {

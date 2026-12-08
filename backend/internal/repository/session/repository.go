@@ -177,17 +177,17 @@ func (r *Repository) UpdateLastUsedAt(ctx context.Context, tx *sql.Tx, sessionID
 	if revoked.Valid {
 		return fmt.Errorf("update last-used time: %w", authentication.ErrSessionConflict)
 	}
-	result, err := tx.ExecContext(ctx, `UPDATE auth_sessions SET last_used_at = ? WHERE id = ? AND revoked_at IS NULL`, databaseTime(at), sessionID)
+	lastUsedAt := databaseTime(at)
+	_, err = tx.ExecContext(ctx, `UPDATE auth_sessions
+		SET last_used_at = GREATEST(COALESCE(last_used_at, ?), ?)
+		WHERE id = ? AND revoked_at IS NULL`, lastUsedAt, lastUsedAt, sessionID)
 	if err != nil {
 		return fmt.Errorf("update session last-used time: %w", err)
 	}
-	n, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("read last-used update row count: %w", err)
-	}
-	if n > 1 {
-		return fmt.Errorf("update last-used time affected %d rows: %w", n, authentication.ErrSessionConflict)
-	}
+	// The row was found and locked above, and that lock remains held through
+	// this transaction. Therefore zero affected rows can mean the monotonic
+	// expression left the value unchanged; it does not imply a missing or
+	// revoked session. The initial locking read distinguishes those cases.
 	return nil
 }
 
@@ -212,6 +212,15 @@ func (r *Repository) Rotate(ctx context.Context, tx *sql.Tx, oldSessionID uint64
 		return fmt.Errorf("lock old session for rotation: %w", err)
 	}
 	if old.RevokedAt != nil || old.ReplacedBySessionID != nil || old.UserID != replacement.UserID || old.FamilyID != replacement.FamilyID {
+		return authentication.ErrSessionConflict
+	}
+	// Login establishes the absolute expiry and rotation must carry that
+	// boundary forward. The source row is locked above, so its persisted
+	// expires_at is the authoritative bound for this family transition.
+	absoluteExpiry := databaseTime(old.ExpiresAt)
+	replacementExpiry := databaseTime(replacement.ExpiresAt)
+	rotationTime := databaseTime(at)
+	if !absoluteExpiry.After(rotationTime) || !replacementExpiry.After(rotationTime) || replacementExpiry.After(absoluteExpiry) {
 		return authentication.ErrSessionConflict
 	}
 	result, err := tx.ExecContext(ctx, `INSERT INTO auth_sessions

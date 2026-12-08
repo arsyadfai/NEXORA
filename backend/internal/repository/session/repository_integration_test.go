@@ -48,11 +48,19 @@ func TestMariaDBSessionLifecycle(t *testing.T) {
 		t.Fatal("generate test identifiers")
 	}
 	suffix := hex.EncodeToString(randBytes[:])
+	tokenHash := func(prefix byte) string { return strings.Repeat(hex.EncodeToString([]byte{prefix}), 16) + suffix }
+	randomUUID := func() (string, error) {
+		var raw [16]byte
+		if _, err := rand.Read(raw[:]); err != nil {
+			return "", err
+		}
+		return uuidFromHex(hex.EncodeToString(raw[:])), nil
+	}
 	userPublic := uuidFromHex(suffix)
 	family := uuidFromHex(hex.EncodeToString(append([]byte{1}, randBytes[:15]...)))
 	public1 := uuidFromHex(hex.EncodeToString(append([]byte{2}, randBytes[:15]...)))
 	public2 := uuidFromHex(hex.EncodeToString(append([]byte{3}, randBytes[:15]...)))
-	token1 := strings.Repeat("a", 62) + "01"
+	token1 := tokenHash('a')
 	if _, err := db.ExecContext(ctx, `INSERT INTO users (public_id,email,display_name,password_hash,status) VALUES (?,?,?,?,'active')`, userPublic, "session-test-"+suffix+"@example.test", "Session Integration", "test-hash"); err != nil {
 		t.Fatal("create isolated integration user")
 	}
@@ -64,11 +72,12 @@ func TestMariaDBSessionLifecycle(t *testing.T) {
 	}
 	r := NewRepository()
 	mk := func(pub, hash string) authentication.NewSession {
-		return authentication.NewSession{PublicID: pub, UserID: userID, FamilyID: family, TokenHash: hash, ExpiresAt: time.Now().UTC().Add(time.Hour)}
+		return authentication.NewSession{PublicID: pub, UserID: userID, FamilyID: family, TokenHash: hash, ExpiresAt: time.Now().UTC().Add(12 * time.Hour)}
 	}
+	firstSession := mk(public1, token1)
 	var firstID uint64
 	if err := database.WithinTransaction(ctx, db, func(tx *sql.Tx) error {
-		if err := r.Create(ctx, tx, mk(public1, token1)); err != nil {
+		if err := r.Create(ctx, tx, firstSession); err != nil {
 			return err
 		}
 		return tx.QueryRowContext(ctx, "SELECT id FROM auth_sessions WHERE public_id = ?", public1).Scan(&firstID)
@@ -85,8 +94,176 @@ func TestMariaDBSessionLifecycle(t *testing.T) {
 	if err != nil || got.ID != firstID || got.LastUsedAt != nil || got.RevokedAt != nil || got.ReplacedBySessionID != nil {
 		t.Fatalf("lookup/null scan failed: %#v %v", got, err)
 	}
+	// Hold transaction A's newer write open while independent transaction B
+	// attempts an older write to the same row.
+	base := time.Now().UTC().Add(time.Minute).Truncate(time.Millisecond)
+	older, newer := base, base.Add(time.Second)
+	txA, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal("begin transaction A", err)
+	}
+	defer txA.Rollback()
+	if err := r.UpdateLastUsedAt(ctx, txA, firstID, newer); err != nil {
+		t.Fatal("transaction A update", err)
+	}
+	bCtx, cancelB := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelB()
+	txB, err := db.BeginTx(bCtx, nil)
+	if err != nil {
+		t.Fatal("begin independent transaction B", err)
+	}
+	defer txB.Rollback()
+	bStarted := make(chan struct{})
+	bDone := make(chan error, 1)
+	go func() {
+		close(bStarted)
+		if err := r.UpdateLastUsedAt(bCtx, txB, firstID, older); err != nil {
+			_ = txB.Rollback()
+			bDone <- err
+			return
+		}
+		bDone <- txB.Commit()
+	}()
+	<-bStarted
+	var bErr error
+	bFinishedEarly := false
+	select {
+	case bErr = <-bDone:
+		bFinishedEarly = true
+		// B completed before A released its lock, which violates the intended
+		// lock contention for this scenario.
+	case <-time.After(100 * time.Millisecond):
+		// B remains unfinished while A holds the row lock. This is an indirect
+		// check: database/sql exposes no portable signal for a MariaDB lock wait.
+	}
+	commitAErr := txA.Commit()
+	if !bFinishedEarly {
+		select {
+		case bErr = <-bDone:
+		case <-bCtx.Done():
+			bErr = bCtx.Err()
+			_ = txB.Rollback()
+			select {
+			case <-bDone:
+			case <-time.After(2 * time.Second):
+				t.Errorf("transaction B did not finish after cancellation and rollback")
+			}
+		}
+	}
+	if bFinishedEarly {
+		t.Errorf("transaction B completed while transaction A still held the row lock")
+	}
+	if commitAErr != nil {
+		t.Errorf("commit transaction A: %v", commitAErr)
+	}
+	if bErr != nil {
+		t.Errorf("transaction B older update/commit: %v", bErr)
+	}
+	var storedLastUsed time.Time
+	if err := db.QueryRowContext(ctx, "SELECT last_used_at FROM auth_sessions WHERE id = ?", firstID).Scan(&storedLastUsed); err != nil {
+		t.Fatal("read concurrent last-used result", err)
+	}
+	if !storedLastUsed.Equal(newer) {
+		t.Fatalf("concurrent last-used result=%v, want maximum %v", storedLastUsed, newer)
+	}
+	for _, at := range []time.Time{newer, older} {
+		if err := database.WithinTransaction(ctx, db, func(tx *sql.Tx) error {
+			return r.UpdateLastUsedAt(ctx, tx, firstID, at)
+		}); err != nil {
+			t.Fatalf("same/older last-used update (%v): %v", at, err)
+		}
+	}
+	if err := db.QueryRowContext(ctx, "SELECT last_used_at FROM auth_sessions WHERE id = ?", firstID).Scan(&storedLastUsed); err != nil {
+		t.Fatal("read last-used after same/older updates", err)
+	}
+	if !storedLastUsed.Equal(newer) {
+		t.Fatalf("same/older update lowered last-used to %v, want %v", storedLastUsed, newer)
+	}
+	// Absolute expiry belongs to the family. Rotations may retain that value,
+	// but may not extend it or produce an already-expired replacement.
+	expiryFamily, err := randomUUID()
+	if err != nil {
+		t.Fatal("generate expiry family ID", err)
+	}
+	defer func() { _, _ = db.ExecContext(ctx, "DELETE FROM auth_sessions WHERE family_id = ?", expiryFamily) }()
+	expiryAt := time.Now().UTC().Truncate(time.Millisecond)
+	absoluteExpiry := expiryAt.Add(12 * time.Hour)
+	makeExpirySession := func(pub, hash string, expires time.Time) authentication.NewSession {
+		return authentication.NewSession{PublicID: pub, UserID: userID, FamilyID: expiryFamily, TokenHash: hash, ExpiresAt: expires}
+	}
+	createExpirySession := func(s authentication.NewSession) (uint64, error) {
+		var id uint64
+		err := database.WithinTransaction(ctx, db, func(tx *sql.Tx) error {
+			if err := r.Create(ctx, tx, s); err != nil {
+				return err
+			}
+			return tx.QueryRowContext(ctx, "SELECT id FROM auth_sessions WHERE public_id = ?", s.PublicID).Scan(&id)
+		})
+		return id, err
+	}
+	equalSourcePublic, err := randomUUID()
+	if err != nil {
+		t.Fatal("generate equal-expiry source ID", err)
+	}
+	equalSource := makeExpirySession(equalSourcePublic, tokenHash('j'), absoluteExpiry)
+	equalSourceID, err := createExpirySession(equalSource)
+	if err != nil {
+		t.Fatal("create equal-expiry source", err)
+	}
+	equalReplacementPublic, err := randomUUID()
+	if err != nil {
+		t.Fatal("generate equal-expiry replacement ID", err)
+	}
+	equalReplacement := makeExpirySession(equalReplacementPublic, tokenHash('k'), absoluteExpiry)
+	if err := database.WithinTransaction(ctx, db, func(tx *sql.Tx) error {
+		return r.Rotate(ctx, tx, equalSourceID, equalReplacement, expiryAt)
+	}); err != nil {
+		t.Fatal("rotation at source absolute expiry should succeed", err)
+	}
+	var storedReplacementExpiry time.Time
+	if err := db.QueryRowContext(ctx, "SELECT expires_at FROM auth_sessions WHERE public_id = ?", equalReplacement.PublicID).Scan(&storedReplacementExpiry); err != nil || !storedReplacementExpiry.Equal(absoluteExpiry) {
+		t.Fatalf("equal replacement expiry=%v want %v err=%v", storedReplacementExpiry, absoluteExpiry, err)
+	}
+
+	for _, tc := range []struct {
+		name              string
+		sourceExpiry      time.Time
+		replacementExpiry time.Time
+		hash              byte
+	}{
+		{name: "expiry extension", sourceExpiry: absoluteExpiry, replacementExpiry: absoluteExpiry.Add(time.Millisecond), hash: 'l'},
+		{name: "expired replacement", sourceExpiry: absoluteExpiry, replacementExpiry: expiryAt, hash: 'm'},
+		{name: "expired source", sourceExpiry: expiryAt.Add(-time.Millisecond), replacementExpiry: expiryAt.Add(-time.Millisecond), hash: 'n'},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sourcePublic, err := randomUUID()
+			if err != nil {
+				t.Fatal("generate expiry test source ID", err)
+			}
+			source := makeExpirySession(sourcePublic, tokenHash(tc.hash), tc.sourceExpiry)
+			sourceID, err := createExpirySession(source)
+			if err != nil {
+				t.Fatal("create expiry test source", err)
+			}
+			replacementPublic, err := randomUUID()
+			if err != nil {
+				t.Fatal("generate expiry test replacement ID", err)
+			}
+			replacement := makeExpirySession(replacementPublic, tokenHash(tc.hash+1), tc.replacementExpiry)
+			err = database.WithinTransaction(ctx, db, func(tx *sql.Tx) error {
+				return r.Rotate(ctx, tx, sourceID, replacement, expiryAt)
+			})
+			if err != authentication.ErrSessionConflict {
+				t.Fatalf("rotation error=%v want %v", err, authentication.ErrSessionConflict)
+			}
+			var replacements int
+			if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM auth_sessions WHERE public_id = ?", replacement.PublicID).Scan(&replacements); err != nil || replacements != 0 {
+				t.Fatalf("invalid replacement count=%d err=%v", replacements, err)
+			}
+		})
+	}
 	missingTx, _ := db.BeginTx(ctx, nil)
-	_, err = r.FindByTokenHash(ctx, missingTx, strings.Repeat("f", 64))
+	_, err = r.FindByTokenHash(ctx, missingTx, tokenHash('b'))
 	_ = missingTx.Rollback()
 	if err != authentication.ErrSessionNotFound {
 		t.Fatalf("missing lookup error = %v", err)
@@ -99,12 +276,12 @@ func TestMariaDBSessionLifecycle(t *testing.T) {
 		t.Fatal("duplicate token hash accepted")
 	}
 	dupPublicTx, _ := db.BeginTx(ctx, nil)
-	err = r.Create(ctx, dupPublicTx, mk(public1, strings.Repeat("9", 62)+"01"))
+	err = r.Create(ctx, dupPublicTx, mk(public1, tokenHash('c')))
 	_ = dupPublicTx.Rollback()
 	if err == nil {
 		t.Fatal("duplicate public ID accepted")
 	}
-	badFK := mk(uuidFromHex(hex.EncodeToString(append([]byte{6}, randBytes[:15]...))), strings.Repeat("d", 62)+"01")
+	badFK := mk(uuidFromHex(hex.EncodeToString(append([]byte{6}, randBytes[:15]...))), tokenHash('d'))
 	badFK.UserID = ^uint64(0)
 	fkTx, _ := db.BeginTx(ctx, nil)
 	err = r.Create(ctx, fkTx, badFK)
@@ -115,7 +292,7 @@ func TestMariaDBSessionLifecycle(t *testing.T) {
 	// A caller rollback after a successful rotation must undo both writes.
 	rollbackOldPublic := uuidFromHex(hex.EncodeToString(append([]byte{7}, randBytes[:15]...)))
 	rollbackReplacementPublic := uuidFromHex(hex.EncodeToString(append([]byte{8}, randBytes[:15]...)))
-	rollbackOld := mk(rollbackOldPublic, strings.Repeat("e", 62)+"01")
+	rollbackOld := mk(rollbackOldPublic, tokenHash('e'))
 	if err := database.WithinTransaction(ctx, db, func(tx *sql.Tx) error { return r.Create(ctx, tx, rollbackOld) }); err != nil {
 		t.Fatal("create rollback source", err)
 	}
@@ -125,7 +302,9 @@ func TestMariaDBSessionLifecycle(t *testing.T) {
 	}
 	rollbackErr := fmt.Errorf("force caller rollback")
 	err = database.WithinTransaction(ctx, db, func(tx *sql.Tx) error {
-		if err := r.Rotate(ctx, tx, rollbackOldID, mk(rollbackReplacementPublic, strings.Repeat("f", 62)+"01"), time.Now().UTC()); err != nil {
+		replacement := mk(rollbackReplacementPublic, tokenHash('f'))
+		replacement.ExpiresAt = rollbackOld.ExpiresAt
+		if err := r.Rotate(ctx, tx, rollbackOldID, replacement, time.Now().UTC()); err != nil {
 			return err
 		}
 		return rollbackErr
@@ -143,7 +322,7 @@ func TestMariaDBSessionLifecycle(t *testing.T) {
 	}
 	singlePublic := uuidFromHex(hex.EncodeToString(append([]byte{9}, randBytes[:15]...)))
 	if err := database.WithinTransaction(ctx, db, func(tx *sql.Tx) error {
-		return r.Create(ctx, tx, mk(singlePublic, strings.Repeat("8", 62)+"01"))
+		return r.Create(ctx, tx, mk(singlePublic, tokenHash('g')))
 	}); err != nil {
 		t.Fatal("create revoke target", err)
 	}
@@ -176,8 +355,10 @@ func TestMariaDBSessionLifecycle(t *testing.T) {
 			if i == 1 {
 				pub = uuidFromHex(hex.EncodeToString(append([]byte{5}, randBytes[:15]...)))
 			}
-			hash := strings.Repeat("c", 62) + fmt.Sprintf("%02d", i)
-			e := database.WithinTransaction(ctx, db, func(tx *sql.Tx) error { return r.Rotate(ctx, tx, firstID, mk(pub, hash), time.Now().UTC()) })
+			hash := tokenHash(byte('h' + i))
+			replacement := mk(pub, hash)
+			replacement.ExpiresAt = firstSession.ExpiresAt
+			e := database.WithinTransaction(ctx, db, func(tx *sql.Tx) error { return r.Rotate(ctx, tx, firstID, replacement, time.Now().UTC()) })
 			if e == nil {
 				mu.Lock()
 				successes++
