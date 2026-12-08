@@ -33,11 +33,19 @@ type Config struct {
 	DBName         string
 	DBMaxOpenConns int
 	DBMaxIdleConns int
+	CookieSecure   bool
 }
 
 // Load reads server settings from the environment and applies safe defaults.
 func Load() (Config, error) {
 	cfg := defaults()
+	if raw := os.Getenv("NEXORA_COOKIE_SECURE"); raw != "" {
+		value, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, fmt.Errorf("NEXORA_COOKIE_SECURE must be true or false")
+		}
+		cfg.CookieSecure = value
+	}
 
 	if host := os.Getenv("NEXORA_HOST"); host != "" {
 		cfg.Host = host
@@ -121,7 +129,7 @@ func loadDatabase(cfg Config) (Config, error) {
 }
 
 func defaults() Config {
-	return Config{Host: defaultHost, Port: defaultPort, DBHost: defaultDBHost, DBPort: defaultDBPort, DBUser: defaultDBUser, DBName: defaultDBName, DBMaxOpenConns: defaultDBMaxOpenConns, DBMaxIdleConns: defaultDBMaxIdleConns}
+	return Config{Host: defaultHost, Port: defaultPort, DBHost: defaultDBHost, DBPort: defaultDBPort, DBUser: defaultDBUser, DBName: defaultDBName, DBMaxOpenConns: defaultDBMaxOpenConns, DBMaxIdleConns: defaultDBMaxIdleConns, CookieSecure: true}
 }
 
 // Address returns the host and port formatted for a TCP listener.

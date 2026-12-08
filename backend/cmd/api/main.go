@@ -15,12 +15,22 @@ import (
 
 	"nexora/backend/internal/config"
 	"nexora/backend/internal/database"
+	"nexora/backend/internal/repository/audit"
+	"nexora/backend/internal/repository/identity"
+	"nexora/backend/internal/repository/session"
+	"nexora/backend/internal/security/ratelimit"
+	"nexora/backend/internal/security/sessiontoken"
+	"nexora/backend/internal/service/authentication"
 	httptransport "nexora/backend/internal/transport/http"
 
 	"github.com/joho/godotenv"
 )
 
 const shutdownTimeout = 10 * time.Second
+
+type systemClock struct{}
+
+func (systemClock) Now() time.Time { return time.Now() }
 
 func main() {
 	if err := run(); err != nil {
@@ -50,9 +60,21 @@ func run() error {
 		}
 	}()
 
+	limiter, err := ratelimit.New()
+	if err != nil {
+		return fmt.Errorf("authentication rate limiter initialization failed")
+	}
+	auth, err := authentication.NewService(authentication.Dependencies{
+		Users: identity.NewDBRepository(db), Passwords: authentication.Argon2PasswordVerifier{},
+		Transactions: authentication.SQLTransactionRunner{DB: db}, Sessions: session.NewRepository(),
+		Audit: audit.NewRepository(db), Tokens: sessiontoken.NewGenerator(), Clock: systemClock{},
+	})
+	if err != nil {
+		return fmt.Errorf("authentication service initialization failed")
+	}
 	server := &http.Server{
 		Addr:              cfg.Address(),
-		Handler:           httptransport.NewRouter(),
+		Handler:           httptransport.NewRouter(httptransport.RouterConfig{Authentication: auth, LoginLimiter: limiter, SecureCookie: cfg.CookieSecure}),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      15 * time.Second,

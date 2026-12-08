@@ -60,10 +60,12 @@ type SessionRequest struct {
 
 // SessionResult contains a replacement token only when rotation occurred.
 type SessionResult struct {
-	UserID          uint64
-	SessionPublicID string
-	SessionToken    string
-	ExpiresAt       time.Time
+	UserID             uint64
+	UserPublicID       string
+	MustChangePassword bool
+	SessionPublicID    string
+	SessionToken       string
+	ExpiresAt          time.Time
 }
 
 // UserCredential is an internal lookup result. PasswordHash is required for password

@@ -73,6 +73,7 @@ type testSessions struct {
 	found         *Session
 	family        []Session
 	updated       uint64
+	revoked       uint64
 	revokedFamily string
 	rotated       *NewSession
 }
@@ -100,7 +101,10 @@ func (r *testSessions) Rotate(_ context.Context, _ *sql.Tx, _ uint64, replacemen
 	r.rotated = &replacement
 	return nil
 }
-func (*testSessions) Revoke(context.Context, *sql.Tx, uint64, time.Time) error { return nil }
+func (r *testSessions) Revoke(_ context.Context, _ *sql.Tx, id uint64, _ time.Time) error {
+	r.revoked = id
+	return r.err
+}
 func (r *testSessions) RevokeFamily(_ context.Context, _ *sql.Tx, family string, _ time.Time) error {
 	r.revokedFamily = family
 	return r.err
@@ -393,6 +397,60 @@ func TestReusedSessionRevokesFamilyAndAuditFailureRollsBack(t *testing.T) {
 	_, err = service.ValidateSession(context.Background(), SessionRequest{Token: validTokenForTest(t)})
 	if !errors.Is(err, ErrDependencyFailure) || !tx.rolledBack || sessions.revokedFamily == "" {
 		t.Fatal("audit failure did not roll back family revocation")
+	}
+}
+
+func TestLogoutRevokesActiveSessionAndAudits(t *testing.T) {
+	service, _, _, tx, sessions, audit := makeService(t)
+	now := service.clock.Now().UTC()
+	active := Session{ID: 12, PublicID: "session-active", UserID: 7, FamilyID: "family-1", CreatedAt: now, ExpiresAt: now.Add(time.Hour)}
+	sessions.found, sessions.family = &active, []Session{active}
+	err := service.Logout(context.Background(), SessionRequest{Token: validTokenForTest(t), RequestID: "req-1"})
+	if err != nil || sessions.revoked != active.ID || !tx.committed || tx.rolledBack {
+		t.Fatalf("logout err=%v revoked=%d tx=%+v", err, sessions.revoked, tx)
+	}
+	if len(audit.sessionEvents) != 1 || audit.sessionEvents[0].Action != AuditActionSessionRevoked || audit.sessionEvents[0].Outcome != AuditOutcomeSuccess {
+		t.Fatalf("unexpected audit events: %+v", audit.sessionEvents)
+	}
+}
+
+func TestLogoutReusedSessionRevokesFamilyAndAudits(t *testing.T) {
+	service, _, _, tx, sessions, audit := makeService(t)
+	now := service.clock.Now().UTC()
+	replacementID := uint64(13)
+	old := Session{ID: 12, PublicID: "session-old", UserID: 7, FamilyID: "family-1", CreatedAt: now, ExpiresAt: now.Add(time.Hour), ReplacedBySessionID: &replacementID}
+	sessions.found, sessions.family = &old, []Session{old}
+	err := service.Logout(context.Background(), SessionRequest{Token: validTokenForTest(t), RequestID: "req-2"})
+	if err != ErrAuthenticationFailed || sessions.revokedFamily != old.FamilyID || !tx.committed || tx.rolledBack {
+		t.Fatalf("logout reuse err=%v family=%q tx=%+v", err, sessions.revokedFamily, tx)
+	}
+	if len(audit.sessionEvents) != 1 {
+		t.Fatalf("audit events=%+v", audit.sessionEvents)
+	}
+	event := audit.sessionEvents[0]
+	if event.Action != AuditActionSessionReuseDetected || event.Outcome != AuditOutcomeSuccess || event.ReasonCode != AuditReasonTokenReuse {
+		t.Fatalf("unexpected reuse audit: %+v", event)
+	}
+}
+
+func TestLogoutReuseAuditFailureRollsBack(t *testing.T) {
+	service, _, _, tx, sessions, audit := makeService(t)
+	now := service.clock.Now().UTC()
+	replacementID := uint64(13)
+	old := Session{ID: 12, PublicID: "session-old", UserID: 7, FamilyID: "family-1", CreatedAt: now, ExpiresAt: now.Add(time.Hour), ReplacedBySessionID: &replacementID}
+	sessions.found, sessions.family = &old, []Session{old}
+	audit.err = errors.New("audit failed")
+	err := service.Logout(context.Background(), SessionRequest{Token: validTokenForTest(t)})
+	if !errors.Is(err, ErrDependencyFailure) || !tx.rolledBack || tx.committed || sessions.revokedFamily != old.FamilyID {
+		t.Fatalf("audit failure err=%v family=%q tx=%+v", err, sessions.revokedFamily, tx)
+	}
+}
+
+func TestLogoutUnknownTokenIsRejected(t *testing.T) {
+	service, _, _, tx, _, _ := makeService(t)
+	err := service.Logout(context.Background(), SessionRequest{Token: validTokenForTest(t)})
+	if err != ErrAuthenticationFailed || !tx.committed || tx.rolledBack {
+		t.Fatalf("unknown token err=%v tx=%+v", err, tx)
 	}
 }
 

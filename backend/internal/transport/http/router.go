@@ -10,10 +10,19 @@ import (
 )
 
 // NewRouter builds the HTTP routes and middleware for the API.
-func NewRouter() *gin.Engine {
+type RouterConfig struct {
+	Authentication authService
+	LoginLimiter   loginLimiter
+	SecureCookie   bool
+}
+
+func NewRouter(config ...RouterConfig) *gin.Engine {
 	router := gin.New()
 	router.Use(requestLogger(), panicRecovery())
 	router.GET("/health", healthHandler)
+	if len(config) > 0 && config[0].Authentication != nil {
+		registerAuthRoutes(router, config[0].Authentication, config[0].LoginLimiter, config[0].SecureCookie)
+	}
 	return router
 }
 

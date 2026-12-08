@@ -137,6 +137,82 @@ func (s *Service) RefreshSession(ctx context.Context, input SessionRequest) (*Se
 	return s.sessionLifecycle(ctx, input, true)
 }
 
+func (s *Service) logout(ctx context.Context, input SessionRequest) error {
+	if s == nil {
+		return ErrDependencyFailure
+	}
+	hash, valid := sessionTokenHash(input.Token)
+	if !valid {
+		return ErrAuthenticationFailed
+	}
+	rejected := false
+	err := s.transactions.WithinTransaction(ctx, func(txCtx context.Context, tx *sql.Tx) error {
+		candidate, err := s.sessions.FindByTokenHash(txCtx, tx, hash)
+		if errors.Is(err, ErrSessionNotFound) {
+			rejected = true
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if candidate == nil || candidate.ID == 0 || candidate.FamilyID == "" {
+			return errors.New("invalid session repository result")
+		}
+		family, err := s.sessions.LockFamily(txCtx, tx, candidate.FamilyID)
+		if err != nil {
+			return err
+		}
+		var current *Session
+		for i := range family {
+			if family[i].ID == candidate.ID {
+				current = &family[i]
+				break
+			}
+		}
+		if current == nil {
+			rejected = true
+			return nil
+		}
+		now := s.clock.Now().UTC()
+		if now.IsZero() {
+			return ErrDependencyFailure
+		}
+		if current.ReplacedBySessionID != nil {
+			if err := s.sessions.RevokeFamily(txCtx, tx, current.FamilyID, now); err != nil {
+				return err
+			}
+			if err := s.audit.RecordSession(txCtx, tx, SessionAuditEvent{ActorUserID: uint64Pointer(current.UserID), RequestID: input.RequestID,
+				SourceIP: input.SourceIP, UserAgent: input.UserAgent, Action: AuditActionSessionReuseDetected,
+				TargetSessionID: current.PublicID, Outcome: AuditOutcomeSuccess, ReasonCode: AuditReasonTokenReuse}); err != nil {
+				return err
+			}
+			rejected = true
+			return nil
+		}
+		if current.RevokedAt != nil {
+			rejected = true
+			return nil
+		}
+		if err := s.sessions.Revoke(txCtx, tx, current.ID, now); err != nil {
+			return err
+		}
+		return s.audit.RecordSession(txCtx, tx, SessionAuditEvent{ActorUserID: uint64Pointer(current.UserID), RequestID: input.RequestID,
+			SourceIP: input.SourceIP, UserAgent: input.UserAgent, Action: AuditActionSessionRevoked, TargetSessionID: current.PublicID, Outcome: AuditOutcomeSuccess})
+	})
+	if err != nil {
+		return ErrDependencyFailure
+	}
+	if rejected {
+		return ErrAuthenticationFailed
+	}
+	return nil
+}
+
+// Logout revokes the presented session and records its audit event atomically.
+func (s *Service) Logout(ctx context.Context, input SessionRequest) error {
+	return s.logout(ctx, input)
+}
+
 func (s *Service) sessionLifecycle(ctx context.Context, input SessionRequest, refresh bool) (*SessionResult, error) {
 	if s == nil {
 		return nil, ErrDependencyFailure
@@ -240,13 +316,13 @@ func (s *Service) sessionLifecycle(ctx context.Context, input SessionRequest, re
 			if err := audit(AuditActionSessionRotated, AuditOutcomeSuccess, ""); err != nil {
 				return err
 			}
-			result = &SessionResult{UserID: current.UserID, SessionPublicID: publicID, SessionToken: raw, ExpiresAt: current.ExpiresAt}
+			result = &SessionResult{UserID: current.UserID, UserPublicID: user.UserPublicID, MustChangePassword: user.MustChangePassword, SessionPublicID: publicID, SessionToken: raw, ExpiresAt: current.ExpiresAt}
 			return nil
 		}
 		if err := s.sessions.UpdateLastUsedAt(txCtx, tx, current.ID, now); err != nil {
 			return err
 		}
-		result = &SessionResult{UserID: current.UserID, SessionPublicID: current.PublicID, ExpiresAt: current.ExpiresAt}
+		result = &SessionResult{UserID: current.UserID, UserPublicID: user.UserPublicID, MustChangePassword: user.MustChangePassword, SessionPublicID: current.PublicID, ExpiresAt: current.ExpiresAt}
 		return nil
 	})
 	if err != nil {
