@@ -125,6 +125,149 @@ func (s *Service) Login(ctx context.Context, input LoginInput) (*LoginResult, er
 		SessionExpiresAt: expiresAt, MustChangePassword: user.MustChangePassword}, nil
 }
 
+// ValidateSession validates a bearer cookie against a locked family snapshot and
+// records activity monotonically. It never returns or persists the supplied token.
+func (s *Service) ValidateSession(ctx context.Context, input SessionRequest) (*SessionResult, error) {
+	return s.sessionLifecycle(ctx, input, false)
+}
+
+// RefreshSession rotates a session once it is at least 15 minutes old. Callers
+// must replace their cookie only after this method returns successfully.
+func (s *Service) RefreshSession(ctx context.Context, input SessionRequest) (*SessionResult, error) {
+	return s.sessionLifecycle(ctx, input, true)
+}
+
+func (s *Service) sessionLifecycle(ctx context.Context, input SessionRequest, refresh bool) (*SessionResult, error) {
+	if s == nil {
+		return nil, ErrDependencyFailure
+	}
+	hash, valid := sessionTokenHash(input.Token)
+	if !valid {
+		return nil, ErrAuthenticationFailed
+	}
+	var result *SessionResult
+	var rejected bool
+	err := s.transactions.WithinTransaction(ctx, func(txCtx context.Context, tx *sql.Tx) error {
+		candidate, err := s.sessions.FindByTokenHash(txCtx, tx, hash)
+		if errors.Is(err, ErrSessionNotFound) {
+			rejected = true
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if candidate == nil || candidate.ID == 0 || candidate.FamilyID == "" {
+			return errors.New("invalid session repository result")
+		}
+		family, err := s.sessions.LockFamily(txCtx, tx, candidate.FamilyID)
+		if err != nil {
+			return err
+		}
+		now := s.clock.Now().UTC()
+		if now.IsZero() {
+			return ErrDependencyFailure
+		}
+		var current *Session
+		for i := range family {
+			if family[i].ID == candidate.ID {
+				current = &family[i]
+				break
+			}
+		}
+		if current == nil {
+			rejected = true
+			return nil
+		}
+		audit := func(action, outcome, reason string) error {
+			return s.audit.RecordSession(txCtx, tx, SessionAuditEvent{ActorUserID: uint64Pointer(current.UserID), RequestID: input.RequestID,
+				SourceIP: input.SourceIP, UserAgent: input.UserAgent, Action: action, TargetSessionID: current.PublicID, Outcome: outcome, ReasonCode: reason})
+		}
+		if current.ReplacedBySessionID != nil {
+			if err := s.sessions.RevokeFamily(txCtx, tx, current.FamilyID, now); err != nil {
+				return err
+			}
+			if err := audit(AuditActionSessionReuseDetected, AuditOutcomeSuccess, AuditReasonTokenReuse); err != nil {
+				return err
+			}
+			rejected = true
+			return nil
+		}
+		if current.RevokedAt != nil {
+			rejected = true
+			return nil
+		}
+		user, err := s.users.FindForAuthentication(txCtx, tx, current.UserID)
+		if err != nil {
+			return err
+		}
+		if user == nil || user.UserID != current.UserID || user.Status != "active" || user.Deleted {
+			if err := audit(AuditActionSessionValidationFailed, AuditOutcomeFailure, ""); err != nil {
+				return err
+			}
+			rejected = true
+			return nil
+		}
+		lastActivity := current.CreatedAt
+		if current.LastUsedAt != nil {
+			lastActivity = *current.LastUsedAt
+		}
+		reason := ""
+		if !current.ExpiresAt.After(now) {
+			reason = AuditReasonAbsoluteExpired
+		} else if !lastActivity.Add(IdleSessionLifetime).After(now) {
+			reason = AuditReasonIdleExpired
+		}
+		if reason != "" {
+			if err := audit(AuditActionSessionValidationFailed, AuditOutcomeFailure, reason); err != nil {
+				return err
+			}
+			rejected = true
+			return nil
+		}
+		if refresh && !now.Before(current.CreatedAt.Add(SessionRotationInterval)) {
+			raw, tokenHash, err := s.tokens.Generate()
+			if err != nil || !validGeneratedSessionToken(raw) || !validGeneratedTokenHash(raw, tokenHash) {
+				return errors.New("invalid generated session token")
+			}
+			publicID, err := newUUIDv4()
+			if err != nil {
+				return err
+			}
+			replacement := NewSession{PublicID: publicID, UserID: current.UserID, FamilyID: current.FamilyID, TokenHash: tokenHash, ExpiresAt: current.ExpiresAt}
+			if err := s.sessions.Rotate(txCtx, tx, current.ID, replacement, now); err != nil {
+				return err
+			}
+			if err := audit(AuditActionSessionRotated, AuditOutcomeSuccess, ""); err != nil {
+				return err
+			}
+			result = &SessionResult{UserID: current.UserID, SessionPublicID: publicID, SessionToken: raw, ExpiresAt: current.ExpiresAt}
+			return nil
+		}
+		if err := s.sessions.UpdateLastUsedAt(txCtx, tx, current.ID, now); err != nil {
+			return err
+		}
+		result = &SessionResult{UserID: current.UserID, SessionPublicID: current.PublicID, ExpiresAt: current.ExpiresAt}
+		return nil
+	})
+	if err != nil {
+		return nil, ErrDependencyFailure
+	}
+	if rejected {
+		return nil, ErrAuthenticationFailed
+	}
+	return result, nil
+}
+
+func sessionTokenHash(raw string) (string, bool) {
+	if !validGeneratedSessionToken(raw) {
+		return "", false
+	}
+	digest := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(digest[:]), true
+}
+
+func uint64Pointer(value uint64) *uint64 { return &value }
+
 // verifyDummyPassword spends the same Argon2id verification work for rejected accounts.
 // The one-time hash is generated with the existing baseline password policy and is never persisted.
 func (s *Service) verifyDummyPassword(plainPassword string) {

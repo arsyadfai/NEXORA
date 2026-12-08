@@ -23,8 +23,12 @@ func (r *testUsers) FindByEmail(_ context.Context, email string) (*UserCredentia
 	r.got = email
 	return r.user, r.err
 }
-func (*testUsers) FindForAuthentication(context.Context, *sql.Tx, uint64) (*UserCredential, error) {
-	return nil, errors.New("unexpected lookup")
+func (r *testUsers) FindForAuthentication(context.Context, *sql.Tx, uint64) (*UserCredential, error) {
+	if r.user == nil {
+		return nil, nil
+	}
+	copy := *r.user
+	return &copy, r.err
 }
 
 type testVerifier struct {
@@ -63,9 +67,14 @@ func (t *testTransaction) WithinTransaction(ctx context.Context, fn func(context
 }
 
 type testSessions struct {
-	created NewSession
-	err     error
-	calls   int
+	created       NewSession
+	err           error
+	calls         int
+	found         *Session
+	family        []Session
+	updated       uint64
+	revokedFamily string
+	rotated       *NewSession
 }
 
 func (r *testSessions) Create(_ context.Context, _ *sql.Tx, s NewSession) error {
@@ -73,27 +82,44 @@ func (r *testSessions) Create(_ context.Context, _ *sql.Tx, s NewSession) error 
 	r.created = s
 	return r.err
 }
-func (*testSessions) FindByTokenHash(context.Context, *sql.Tx, string) (*Session, error) {
-	return nil, nil
+func (r *testSessions) FindByTokenHash(context.Context, *sql.Tx, string) (*Session, error) {
+	if r.found != nil {
+		v := *r.found
+		return &v, nil
+	}
+	return nil, ErrSessionNotFound
 }
-func (*testSessions) LockFamily(context.Context, *sql.Tx, string) ([]Session, error)     { return nil, nil }
-func (*testSessions) UpdateLastUsedAt(context.Context, *sql.Tx, uint64, time.Time) error { return nil }
-func (*testSessions) Rotate(context.Context, *sql.Tx, uint64, NewSession, time.Time) error {
+func (r *testSessions) LockFamily(context.Context, *sql.Tx, string) ([]Session, error) {
+	return r.family, nil
+}
+func (r *testSessions) UpdateLastUsedAt(_ context.Context, _ *sql.Tx, id uint64, _ time.Time) error {
+	r.updated = id
+	return r.err
+}
+func (r *testSessions) Rotate(_ context.Context, _ *sql.Tx, _ uint64, replacement NewSession, _ time.Time) error {
+	r.rotated = &replacement
 	return nil
 }
-func (*testSessions) Revoke(context.Context, *sql.Tx, uint64, time.Time) error       { return nil }
-func (*testSessions) RevokeFamily(context.Context, *sql.Tx, string, time.Time) error { return nil }
+func (*testSessions) Revoke(context.Context, *sql.Tx, uint64, time.Time) error { return nil }
+func (r *testSessions) RevokeFamily(_ context.Context, _ *sql.Tx, family string, _ time.Time) error {
+	r.revokedFamily = family
+	return r.err
+}
 
 type testAudit struct {
-	event LoginAuditEvent
-	err   error
+	event         LoginAuditEvent
+	err           error
+	sessionEvents []SessionAuditEvent
 }
 
 func (r *testAudit) RecordLogin(_ context.Context, _ *sql.Tx, e LoginAuditEvent) error {
 	r.event = e
 	return r.err
 }
-func (*testAudit) RecordSession(context.Context, *sql.Tx, SessionAuditEvent) error { return nil }
+func (r *testAudit) RecordSession(_ context.Context, _ *sql.Tx, e SessionAuditEvent) error {
+	r.sessionEvents = append(r.sessionEvents, e)
+	return r.err
+}
 
 type testToken struct {
 	raw, hash string
@@ -272,6 +298,101 @@ func TestTokenHashMismatchIsRejectedBeforeSessionInsert(t *testing.T) {
 	}
 	if sessions.calls != 0 || transaction.committed || transaction.rolledBack {
 		t.Fatal("mismatched token hash reached session transaction")
+	}
+}
+
+func TestSessionLifecycleValidationAndExpiry(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		mutate     func(*Session)
+		wantReason string
+	}{
+		{name: "absolute expiry", mutate: func(s *Session) { s.ExpiresAt = time.Date(2026, 12, 6, 18, 0, 0, 0, time.UTC) }, wantReason: AuditReasonAbsoluteExpired},
+		{name: "idle expiry", mutate: func(s *Session) { old := time.Date(2026, 12, 6, 17, 0, 0, 0, time.UTC); s.LastUsedAt = &old }, wantReason: AuditReasonIdleExpired},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service, _, _, tx, sessions, audit := makeService(t)
+			now := service.clock.Now().UTC()
+			sessions.found = &Session{ID: 4, PublicID: "session-public", UserID: 7, FamilyID: "550e8400-e29b-41d4-a716-446655440001", CreatedAt: now.Add(-time.Hour), ExpiresAt: now.Add(time.Hour)}
+			tc.mutate(sessions.found)
+			sessions.family = []Session{*sessions.found}
+			_, err := service.ValidateSession(context.Background(), SessionRequest{Token: validTokenForTest(t)})
+			if err != ErrAuthenticationFailed || !tx.committed || tx.rolledBack {
+				t.Fatalf("err=%v tx=%+v", err, tx)
+			}
+			if len(audit.sessionEvents) != 1 || audit.sessionEvents[0].ReasonCode != tc.wantReason {
+				t.Fatalf("events=%+v", audit.sessionEvents)
+			}
+		})
+	}
+}
+
+func TestSessionLifecycleRejectsMalformedAndUnknownTokens(t *testing.T) {
+	service, _, _, tx, _, _ := makeService(t)
+	for _, token := range []string{"bad", ""} {
+		if _, err := service.ValidateSession(context.Background(), SessionRequest{Token: token}); err != ErrAuthenticationFailed {
+			t.Fatalf("token rejected with %v", err)
+		}
+	}
+	if tx.committed {
+		t.Fatal("malformed token opened transaction")
+	}
+	_, err := service.ValidateSession(context.Background(), SessionRequest{Token: validTokenForTest(t)})
+	if err != ErrAuthenticationFailed || !tx.committed {
+		t.Fatalf("unknown token err=%v", err)
+	}
+}
+
+func TestValidSessionUpdatesLastUsed(t *testing.T) {
+	service, _, _, _, sessions, _ := makeService(t)
+	now := service.clock.Now().UTC()
+	sessions.found = &Session{ID: 3, PublicID: "session-public", UserID: 7, FamilyID: "550e8400-e29b-41d4-a716-446655440001", CreatedAt: now.Add(-time.Minute), ExpiresAt: now.Add(time.Hour)}
+	sessions.family = []Session{*sessions.found}
+	result, err := service.ValidateSession(context.Background(), SessionRequest{Token: validTokenForTest(t)})
+	if err != nil || result == nil || result.UserID != 7 || sessions.updated != 3 {
+		t.Fatalf("result=%+v updated=%d err=%v", result, sessions.updated, err)
+	}
+}
+
+func TestSessionRotationPreservesAbsoluteExpiryAndAuditsAtomically(t *testing.T) {
+	service, _, _, tx, sessions, audit := makeService(t)
+	now := service.clock.Now().UTC()
+	old := Session{ID: 9, PublicID: "session-old", UserID: 7, FamilyID: "550e8400-e29b-41d4-a716-446655440001", CreatedAt: now.Add(-SessionRotationInterval), ExpiresAt: now.Add(time.Hour)}
+	sessions.found = &old
+	sessions.family = []Session{old}
+	newToken := validTokenForTest(t)
+	digest := sha256.Sum256([]byte(newToken))
+	service.tokens = testToken{raw: newToken, hash: hex.EncodeToString(digest[:])}
+	result, err := service.RefreshSession(context.Background(), SessionRequest{Token: validTokenForTest(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.SessionToken != newToken || !result.ExpiresAt.Equal(old.ExpiresAt) || sessions.rotated == nil || !sessions.rotated.ExpiresAt.Equal(old.ExpiresAt) {
+		t.Fatal("rotation did not preserve expiry or return replacement token")
+	}
+	if !tx.committed || len(audit.sessionEvents) != 1 || audit.sessionEvents[0].Action != AuditActionSessionRotated {
+		t.Fatal("rotation and audit were not atomic")
+	}
+}
+
+func TestReusedSessionRevokesFamilyAndAuditFailureRollsBack(t *testing.T) {
+	service, _, _, tx, sessions, audit := makeService(t)
+	now := service.clock.Now().UTC()
+	replacementID := uint64(10)
+	old := Session{ID: 9, PublicID: "session-old", UserID: 7, FamilyID: "550e8400-e29b-41d4-a716-446655440001", CreatedAt: now.Add(-time.Hour), ExpiresAt: now.Add(time.Hour), ReplacedBySessionID: &replacementID}
+	sessions.found = &old
+	sessions.family = []Session{old}
+	_, err := service.ValidateSession(context.Background(), SessionRequest{Token: validTokenForTest(t)})
+	if err != ErrAuthenticationFailed || sessions.revokedFamily != old.FamilyID || !tx.committed || len(audit.sessionEvents) != 1 || audit.sessionEvents[0].Action != AuditActionSessionReuseDetected {
+		t.Fatalf("reuse handling err=%v", err)
+	}
+	service, _, _, tx, sessions, audit = makeService(t)
+	sessions.found = &old
+	sessions.family = []Session{old}
+	audit.err = errors.New("audit failed")
+	_, err = service.ValidateSession(context.Background(), SessionRequest{Token: validTokenForTest(t)})
+	if !errors.Is(err, ErrDependencyFailure) || !tx.rolledBack || sessions.revokedFamily == "" {
+		t.Fatal("audit failure did not roll back family revocation")
 	}
 }
 

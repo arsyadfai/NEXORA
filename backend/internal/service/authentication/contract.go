@@ -26,6 +26,11 @@ var (
 	ErrSessionConflict   = errors.New("session state conflict")
 )
 
+const (
+	IdleSessionLifetime     = 30 * time.Minute
+	SessionRotationInterval = 15 * time.Minute
+)
+
 // LoginInput is supplied by the transport layer. Password must never be logged or
 // included in an error or result.
 type LoginInput struct {
@@ -43,6 +48,22 @@ type LoginResult struct {
 	SessionToken       string
 	SessionExpiresAt   time.Time
 	MustChangePassword bool
+}
+
+// SessionRequest carries the opaque cookie and sanitized request audit context.
+type SessionRequest struct {
+	Token     string
+	RequestID string
+	SourceIP  net.IP
+	UserAgent string
+}
+
+// SessionResult contains a replacement token only when rotation occurred.
+type SessionResult struct {
+	UserID          uint64
+	SessionPublicID string
+	SessionToken    string
+	ExpiresAt       time.Time
 }
 
 // UserCredential is an internal lookup result. PasswordHash is required for password
