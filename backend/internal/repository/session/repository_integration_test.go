@@ -405,6 +405,67 @@ func TestMariaDBSessionLifecycle(t *testing.T) {
 	if !before.Equal(after) {
 		t.Fatal("family revoke changed first revocation time")
 	}
+	// Race rotation against family revocation. The family lock protocol must
+	// ensure that either rotation loses to the revocation, or its replacement
+	// is included in the committed family revocation.
+	raceFamily, err := randomUUID()
+	if err != nil {
+		t.Fatal("generate race family ID", err)
+	}
+	defer func() { _, _ = db.ExecContext(ctx, "DELETE FROM auth_sessions WHERE family_id = ?", raceFamily) }()
+	raceSourcePublic, err := randomUUID()
+	if err != nil {
+		t.Fatal("generate race source ID", err)
+	}
+	raceSource := mk(raceSourcePublic, tokenHash('r'))
+	raceSource.FamilyID = raceFamily
+	var raceSourceID uint64
+	if err := database.WithinTransaction(ctx, db, func(tx *sql.Tx) error {
+		if err := r.Create(ctx, tx, raceSource); err != nil {
+			return err
+		}
+		return tx.QueryRowContext(ctx, "SELECT id FROM auth_sessions WHERE public_id = ?", raceSourcePublic).Scan(&raceSourceID)
+	}); err != nil {
+		t.Fatal("create race source", err)
+	}
+	raceReplacementPublic, err := randomUUID()
+	if err != nil {
+		t.Fatal("generate race replacement ID", err)
+	}
+	raceReplacement := mk(raceReplacementPublic, tokenHash('s'))
+	raceReplacement.FamilyID = raceFamily
+	raceReplacement.ExpiresAt = raceSource.ExpiresAt
+	startRace := make(chan struct{})
+	rotateDone := make(chan error, 1)
+	revokeDone := make(chan error, 1)
+	go func() {
+		<-startRace
+		rotateDone <- database.WithinTransaction(ctx, db, func(tx *sql.Tx) error {
+			return r.Rotate(ctx, tx, raceSourceID, raceReplacement, time.Now().UTC())
+		})
+	}()
+	go func() {
+		<-startRace
+		revokeDone <- database.WithinTransaction(ctx, db, func(tx *sql.Tx) error {
+			return r.RevokeFamily(ctx, tx, raceFamily, time.Now().UTC())
+		})
+	}()
+	close(startRace)
+	rotateErr := <-rotateDone
+	if rotateErr != nil && rotateErr != authentication.ErrSessionConflict {
+		t.Fatalf("rotation/family-revoke race returned unexpected error: %v", rotateErr)
+	}
+	if err := <-revokeDone; err != nil {
+		t.Fatalf("family revoke in rotation race: %v", err)
+	}
+	var raceCount, raceRevoked int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*), SUM(revoked_at IS NOT NULL)
+		FROM auth_sessions WHERE family_id = ?`, raceFamily).Scan(&raceCount, &raceRevoked); err != nil {
+		t.Fatal("read rotation/revocation race state", err)
+	}
+	if raceCount < 1 || raceCount != raceRevoked {
+		t.Fatalf("race family total/revoked = %d/%d; expected every committed session revoked", raceCount, raceRevoked)
+	}
 }
 
 func uuidFromHex(s string) string {

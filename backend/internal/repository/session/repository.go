@@ -85,6 +85,58 @@ func scanSession(row interface{ Scan(...any) error }) (*authentication.Session, 
 
 func databaseTime(at time.Time) time.Time { return at.UTC().Truncate(time.Millisecond) }
 
+// lockSessionFamily acquires every row for the target's immutable family in the
+// common ascending-ID order. Callers must use the locked snapshot to find and
+// validate the target row.
+func (r *Repository) lockSessionFamily(ctx context.Context, tx *sql.Tx, sessionID uint64) (string, []authentication.Session, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT `+sessionColumns+` FROM auth_sessions
+		WHERE family_id = (SELECT family_id FROM auth_sessions WHERE id = ?)
+		ORDER BY id ASC FOR UPDATE`, sessionID)
+	if err != nil {
+		return "", nil, fmt.Errorf("lock session family for mutation: %w", err)
+	}
+	family := make([]authentication.Session, 0)
+	var targetFound bool
+	var familyID string
+	var resultErr error
+	for rows.Next() {
+		s, scanErr := scanSession(rows)
+		if scanErr != nil {
+			resultErr = fmt.Errorf("scan locked session family: %w", scanErr)
+			break
+		}
+		if s.ID == sessionID {
+			targetFound = true
+			familyID = s.FamilyID
+		}
+		family = append(family, *s)
+	}
+	if resultErr == nil {
+		if err := rows.Err(); err != nil {
+			resultErr = fmt.Errorf("iterate locked session family: %w", err)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		resultErr = errors.Join(resultErr, fmt.Errorf("close locked session family: %w", err))
+	}
+	if resultErr != nil {
+		return "", nil, resultErr
+	}
+	if !targetFound {
+		return "", nil, authentication.ErrSessionNotFound
+	}
+	return familyID, family, nil
+}
+
+func findSessionInFamily(family []authentication.Session, sessionID uint64) (*authentication.Session, bool) {
+	for i := range family {
+		if family[i].ID == sessionID {
+			return &family[i], true
+		}
+	}
+	return nil, false
+}
+
 func (r *Repository) Create(ctx context.Context, tx *sql.Tx, s authentication.NewSession) error {
 	if err := validTx(tx); err != nil {
 		return err
@@ -204,12 +256,13 @@ func (r *Repository) Rotate(ctx context.Context, tx *sql.Tx, oldSessionID uint64
 	if err := validateNew(replacement); err != nil {
 		return fmt.Errorf("validate replacement session: %w", err)
 	}
-	old, err := scanSession(tx.QueryRowContext(ctx, `SELECT `+sessionColumns+` FROM auth_sessions WHERE id = ? FOR UPDATE`, oldSessionID))
-	if errors.Is(err, sql.ErrNoRows) {
-		return authentication.ErrSessionNotFound
-	}
+	_, family, err := r.lockSessionFamily(ctx, tx, oldSessionID)
 	if err != nil {
-		return fmt.Errorf("lock old session for rotation: %w", err)
+		return err
+	}
+	old, ok := findSessionInFamily(family, oldSessionID)
+	if !ok {
+		return authentication.ErrSessionNotFound
 	}
 	if old.RevokedAt != nil || old.ReplacedBySessionID != nil || old.UserID != replacement.UserID || old.FamilyID != replacement.FamilyID {
 		return authentication.ErrSessionConflict
@@ -261,15 +314,15 @@ func (r *Repository) Revoke(ctx context.Context, tx *sql.Tx, sessionID uint64, a
 	if at.IsZero() {
 		return errors.New("revocation time must not be zero")
 	}
-	var revoked sql.NullTime
-	err := tx.QueryRowContext(ctx, `SELECT revoked_at FROM auth_sessions WHERE id = ? FOR UPDATE`, sessionID).Scan(&revoked)
-	if errors.Is(err, sql.ErrNoRows) {
+	_, family, err := r.lockSessionFamily(ctx, tx, sessionID)
+	if err != nil {
+		return err
+	}
+	s, ok := findSessionInFamily(family, sessionID)
+	if !ok {
 		return authentication.ErrSessionNotFound
 	}
-	if err != nil {
-		return fmt.Errorf("lock session for revocation: %w", err)
-	}
-	if revoked.Valid {
+	if s.RevokedAt != nil {
 		return nil
 	}
 	result, err := tx.ExecContext(ctx, `UPDATE auth_sessions SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?`, databaseTime(at), sessionID)
@@ -295,6 +348,9 @@ func (r *Repository) RevokeFamily(ctx context.Context, tx *sql.Tx, familyID stri
 	}
 	if at.IsZero() {
 		return errors.New("revocation time must not be zero")
+	}
+	if _, err := r.LockFamily(ctx, tx, familyID); err != nil {
+		return err
 	}
 	_, err := tx.ExecContext(ctx, `UPDATE auth_sessions SET revoked_at = COALESCE(revoked_at, ?) WHERE family_id = ?`, databaseTime(at), familyID)
 	if err != nil {

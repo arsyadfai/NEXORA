@@ -441,7 +441,7 @@ func TestEveryWriteBindsUTCMillisecondTime(t *testing.T) {
 		assertTime(t, state.calls[2].args[0].Value)
 	})
 	t.Run("Revoke", func(t *testing.T) {
-		state := newScript(queryStep([][]driver.Value{{nil}}), execStep(result{affected: 1}, nil))
+		state := newScript(queryStep(rowsFrom(sessionRow())), execStep(result{affected: 1}, nil))
 		_, tx := beginScript(t, state)
 		defer tx.Rollback()
 		if err := r.Revoke(ctx, tx, 1, input); err != nil {
@@ -450,13 +450,13 @@ func TestEveryWriteBindsUTCMillisecondTime(t *testing.T) {
 		assertTime(t, state.calls[1].args[0].Value)
 	})
 	t.Run("RevokeFamily", func(t *testing.T) {
-		state := newScript(execStep(result{}, nil))
+		state := newScript(queryStep(nil), execStep(result{}, nil))
 		_, tx := beginScript(t, state)
 		defer tx.Rollback()
 		if err := r.RevokeFamily(ctx, tx, newSession().FamilyID, input); err != nil {
 			t.Fatal(err)
 		}
-		assertTime(t, state.calls[0].args[0].Value)
+		assertTime(t, state.calls[1].args[0].Value)
 	})
 }
 
